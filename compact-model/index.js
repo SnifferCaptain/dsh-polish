@@ -436,6 +436,15 @@ export function apply(ctx, config = {}) {
       var session = store && typeof store.get === 'function' ? store.get(sessionId) : null
       if (session) {
         var view = liveViewFromLog(session)
+        // DSH 0.2.2+ owns the pending/last-used fold (including adapter-default
+        // retirement). An older model/selection in the log need not be pending.
+        try {
+          var agent = ctx.get?.('agents')?.get?.(sessionId)
+          if (agent && agent.session === session && typeof agent.model?.current === 'function') {
+            var selected = pickLiveSelection({ next: agent.model.current() })
+            if (selected) return { sel: selected, via: 'agent-model', stepOpen: !!view?.stepOpen }
+          }
+        } catch (error) {}
         var sel = pickLiveSelection(view)
         if (view && (sel || view.stepOpen)) return { sel: sel, via: 'session-log', stepOpen: view.stepOpen }
       }
@@ -1057,7 +1066,7 @@ export function apply(ctx, config = {}) {
   ctx.effect(
     function () {
       if (!ctx.connection || !ctx.connection.fetch || typeof ctx.connection.fetch.register !== 'function') return
-      ctx.connection.fetch.register({
+      return ctx.connection.fetch.register({
         path: STATUS_PATH,
         methods: ['GET'],
         requestBody: 'buffered',

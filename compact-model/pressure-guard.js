@@ -38,10 +38,8 @@
  *   * ctx.llm.resolveModelInfo(provider, model, signal) → context.contextWindow，
  *     拿不到时退回 session.requestContext().contextWindow（自定义 provider 常走这条）；
  *   * ctx.tokenMeter.measure(session) → { totalTokens, baseline{kind,tokens,usage} }；
- *   * ctx.get('compaction').compactIfNeeded({session,options:{}}, trigger, signal)
- *     ——内部只用 agent.session / agent.options，最小 agent 即可（源码核对：
- *     reservedCompletionTokens 只读 session.requestHeader().config.maxTokens，
- *     summarizeWithLlm 读 session.requestHeader/toolHistory/id + agent.options）；
+ *   * ctx.get('compaction').compactIfNeeded(agent, trigger, signal) 使用原 Agent：
+ *     0.4 的失败计数按 Agent 身份隔离，摘要回退还需要 agent.model.current()；
  *   * ctx.get('toolResultPruner').pruneSession(session) → { pruned, charsRemoved }；
  *   * 压缩并发锁冲突抛 ManualCompactionError，code === 'busy' → 吞掉放行。
  *
@@ -174,8 +172,9 @@ export function applyPressureGuard(ctx, config) {
       try {
         return await run(hand)
       } catch (error) {
+        if (handed) throw error // 下游的拒绝必须原样传递，不能吞成无效 decision。
         log.error(`[dsh-polish:compact-model:pressure-guard] ${name} failed; passing through: ${error?.message ?? error}`)
-        return handed ? undefined : next0()
+        return next0()
       }
     })()
   }
@@ -284,9 +283,8 @@ export function applyPressureGuard(ctx, config) {
     }
 
     try {
-      // 最小 agent（{session, options:{}}）：compactIfNeeded 内部只用
-      // agent.session 与 agent.options（源码核对，见头部）；绝不调 compactNow。
-      await compaction.compactIfNeeded({ session, options: {} }, 'pressure', signal)
+      // 新版引擎的路由回退还会读取 agent.model.current()，保留真实 Agent。
+      await compaction.compactIfNeeded(agent, 'pressure', signal)
     } catch (error) {
       if (error?.code === 'busy') {
         // 已有压缩在跑（并发安全）：交给它，不报错。
@@ -317,6 +315,14 @@ export function applyPressureGuard(ctx, config) {
   // 用户明确要求：压缩失败不要自动重试。这里只在 provider 已确认超窗时补一次
   // 压缩，让**后续**回合还有空间；本次请求的错误原样返回，绝不重发同一个请求。
   ctx.on('agent/request-error', (event, next) => guardedListener(logger, 'agent/request-error', next, (hand) => overflowRecovery(event, hand)))
+  // 0.4 将成功和失败都交给 request-finish，异常信息在 reason.failure。
+  // 两代驱动只发其中一种事件；普通成功和 max-tokens 不触发兜底。
+  ctx.on('agent/request-finish', (event, next) => {
+    if (event.reason?.kind !== 'error' && event.reason?.kind !== 'aborted') return next()
+    return guardedListener(logger, 'agent/request-finish', next, (hand) => overflowRecovery({
+      agent: event.agent, failure: event.reason.failure, signal: event.signal,
+    }, hand))
+  })
   async function overflowRecovery({ agent, failure, signal }, next) {
     if (signal?.aborted) return next()
     // 动态导入失败时 code 为 undefined；此时绝不能把 undefined 当成「超窗」去压缩。
@@ -328,7 +334,7 @@ export function applyPressureGuard(ctx, config) {
     const before = session.surface.replaceGeneration
     try {
       service('toolResultPruner')?.pruneSession?.(session)
-      await service('compaction')?.compactIfNeeded?.({ session, options: {} }, 'context-overflow', signal)
+      await service('compaction')?.compactIfNeeded?.(agent, 'context-overflow', signal)
     } catch (error) {
       logger.error(`[dsh-polish:compact-model:pressure-guard] overflow compaction failed: ${error?.message ?? error}`)
     }

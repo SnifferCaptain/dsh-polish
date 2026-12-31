@@ -10,6 +10,7 @@
     var NS_MODE_SWITCH = 'dsh-polish:mode-switch'
     var NS_SHELL_LOCAL = 'dsh-polish:shell-local'
     var NS_VISUALIZE = 'dsh-polish:visualize'
+    var NS_INTELLIGENT_UI = 'dsh-polish:intelligent-ui'
     var NS_PROMPTS = 'dsh-polish:prompts'
     var NS_KEEP_EFFORT = 'dsh-polish:keep-effort'
     var NS_SESSION_SLIM = 'dsh-polish:session-slim'
@@ -48,7 +49,7 @@
     /** Hidden session-occupant tag, written into the composer tool row. */
     var HISTORY_TAG = 'data-dshp-history'
     /**
-     * How many user+assistant messages one `remote.session.page` request may
+     * How many user+assistant messages one session history request may
      * cover. Non-message events (tool calls, turn markers) ride along inside
      * the page but do not count against this.
      */

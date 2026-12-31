@@ -16,7 +16,7 @@ DSH 的一组可独立开关的增强组件。组件以一个 Cordis bundle 发�
 | `workspace-lru` | ✔ | 工作区切换、最近使用排序 | 需要工作区服务和本地状态 | 继续减少对页面结构的依赖 |
 | `timer` | — | 定时器相关能力 | DSH 官方自动化任务已覆盖该场景；本组件默认停用 | 停止维护，不再做兼容开发 |
 | `notify` | ✔ | 任务完成、需要处理时播放提示音或发送通知 | 系统通知受浏览器 / 桌面权限影响；提示音不依赖通知权限 | 当前环境已验证可用，保持 best-effort |
-| `mode-switch` | ✔ | 在会话菜单切换 `standard`、`ptc`、`cordis`、`minimal` | cold session 切换需要先恢复 Agent | 维护 preset 切换兼容性 |
+| `mode-switch` | ✔ | 在空闲会话中切换内置或自定义预设 | cold session 切换需要先恢复 Agent | 维护 preset 切换兼容性 |
 | `skill-loader` | ✔ | 从个人 skills 目录加载 `SKILL.md` | 可能与官方 skill filesystem 重复注册 | 保持根目录去重 |
 | `prompts` | ✔ | 管理按模式划分的系统提示词和工具提示 | `minimal` 的 persona 是完整提示词；自定义 `replace` 会顶替它 | 维护 DSH preset 兼容性 |
 | `shell-local` | ✔ | 提供本地 shell 能力 | 当前可用性依赖部署权限和沙箱策略 | 只修明确的安全边界，不增加隐式执行 |
@@ -27,30 +27,39 @@ DSH 的一组可独立开关的增强组件。组件以一个 Cordis bundle 发�
 | `ptc-log-repair` | — | 打开历史报「PTC dispatch repeats subCallId」时自愈日志 | 只修数据（后一次执行占用的 id 整组改名，原子写 + 时间戳备份）；其他损坏原样抛出 | 跟踪 DSH 会话格式读端校验变化 |
 | `better-model-config` | ✔ | 在官方「模型」页**行内**扩展：逐模型协议（换到同网关兄弟路线）、参考表填充空字段、思考开关（可逆）、/v1 双向自动修复 | 单一入口（官方编辑器）；写入官方 `llm-pi-ai` 配置；编辑器打开期间排队、关闭即落盘；价格仅显示 | 跟进官方模型页 DOM 锚点（哈希类子串）与 pi-ai 配置 schema |
 | `workspace-guard` | ✔ | 观察宿主权威的会话列表，把「工作区成员表里丢了」的已持久化会话按 canonical cwd 补回所属工作区 | 只补不删：从不修改会话日志、从不把会话移出工作区；这是**补偿**不是根因拦截——覆盖成员表的那次写入在核心里，插件拦不住，只能在写完之后再补 | 跟随 DSH 工作区注册表与会话持久化接口变化 |
+| `intelligent-ui` | — | 在已完成的聊天回复下显示交互图表和只提交一次的可编辑表格 | 实验组件，默认关闭；提交契约已检查 DSH 0.2.1-rc.5 至 0.4.0-rc.2 | 先在临时会话验证 |
 
 ## 功能说明
+
+### 智能界面（实验性）
+
+`intelligent-ui` 随 `dsh-polish` 一起安装，组件开关默认关闭。关闭时不会注入提示词、渲染卡片或注册提交接口。要试用，在「插件 → dsh-polish」中打开 `intelligent-ui`，再用临时会话让模型生成交互图表或可编辑表格。只有成功结束的回合中，合法且完整闭合的 `dsh-ui` JSON 块才会显示为卡片；原 Markdown 不改写。
+
+- **图表**：支持折线、分组柱状和散点，可切换图例、缩放横轴、查看数据点。卡片高度固定，同一标签页刷新会保留近期的图表设置和表格编辑值。
+- **表格**：可编辑、可预览即将发出的表格数据及来源回复。明确点击「提交并发送」才会排入一条真正的用户消息，不覆盖输入框。刷新、滚动和编辑不会发送；宿主先持久化提交占位，再入队，重复点击或结果不明都不会自动重发。
 
 ### 提示词管理
 
 `prompts` 提供两类提示词配置：
 
-- **系统提示词**：每个 Agent preset 都有自己的只读内置模板，包括 `standard`、`ptc`、`cordis` 和 `minimal`；用户创建的模板单独列出。模板正文支持变量 `{{model}}`（当前模型名）和 `{{provider}}`（提供方），在每次模型调用装配时实时代入（与 DSH 内置的同名变量同源）；其余 `{{...}}` 原样保留、不做解析——组件自己完成代入并保持 section 非插值，因此模板里写错变量名不会让装配抛错、不影响 API 可用性。
+- **系统提示词**：每个 Agent preset 都有自己的只读内置模板，来自当前 DSH 预设列表，包含用户自定义模式；用户创建的模板单独列出。模板正文支持变量 `{{model}}`（当前模型名）和 `{{provider}}`（提供方），在每次模型调用装配时实时代入（与 DSH 内置的同名变量同源）；其余 `{{...}}` 原样保留、不做解析——组件自己完成代入并保持 section 非插值，因此模板里写错变量名不会让装配抛错、不影响 API 可用性。
 - **工具提示**：只修改工具描述文本，不改变工具参数、工具名称或执行行为。
 
-内置模板直接来自 DSH 的 preset 定义，不需要调用模型探测。系统提示词支持追加和整份替换；由于 `minimal` 的默认 persona 是完整提示词，选择整份替换时会顶替该 persona，这是该模式的明确语义。
+切换模式、改用另一份模板、删除模板或恢复默认后，下一步按当前会话实际使用的预设装配。完整 persona 的追加会保留原文；PTC 整份替换保留调用规则和 SDK。工具模式未设置时适用于全部预设（含以后新增的），显式空数组表示全部关闭。
 
-“工具提示”页通过只读 Host 路由读取全局注册表，以及每个已声明 Agent preset 的工具作用域。打开“工具提示”页时读取一次；此后只有用户明确点击刷新才会重新读取。它不再从 live session 的模型装配中探测工具，后台会话也不会在编辑过程中改动列表。存在未保存的工具提示修改时，刷新会被拒绝。目录是已声明全局工具与 preset 工具的稳定并集；只在 live session 中临时受限或产生的工具，明确不纳入这个可编辑目录。
+工具页只读取全局及预设作用域的工具，不扫描会话。修改的是发给模型的原生描述或 PTC 的 `tools:sdk`，不修改注册表和执行权限。只在 PTC 内部提供、从未被原生预设列出的工具，部分 DSH 版本无法自动列举。此时可用「按名称添加」填入准确工具名，已保存但未列出的工具仍可编辑。0.2.2 的 `run_code` 外层描述由执行器维护，保留原文。
 
-#### 上下文嵌入（1.4.17）
+#### 上下文嵌入
 
-除了系统/工具提示词，DSH 还会注入若干**每请求都可见**的上下文：`Current runtime context.` 运行时快照（工作目录、沙箱策略、审批策略、Harness checkout、Web GUI 地址）、技能目录消息、时间上下文消息、模型切换提示，以及压缩时发给压缩模型的末尾指令。「上下文嵌入」页按这五类各给一行，每一类都能直接调整：
+「上下文嵌入」分别管理运行时快照、技能、时间、模型切换、指令文件、压缩指令与新检查点的摘要前缀。
 
 - **运行时快照 section**——`working-directory:current`、`sandbox:policy`、`approval:policy`、`harness:source`、`app:web-surface` 各自支持 `keep`（原样）、`off`（从快照中移除该 section）、静态项还支持 `custom`（自定义文案）。custom 模板支持变量 `{{cwd}}`（工作目录投影，实时）、`{{checkout}}` 与 `{{webUrl}}`（插件加载时从 DSH 自己渲染的文案里捕获一次）、`{{model}}`/`{{provider}}`；其余 `{{...}}` 原样保留（fail-open）。`sandbox:policy`/`approval:policy` 是会话中可变的动态状态，v1 只提供 keep/off——静态 custom 文案会陈旧。
 - **技能提示 / 时间提示 / 模型切换提示**——各自支持 `keep`、`off`（提交前整条删除）、`custom`（原位改写消息文本；保留 message id 与目录 source——DSH 自己的 digest 逻辑看到的目录仍然稳定，日志不累积副本）。目录模板可用 `{{entries}}`、`{{count}}`、`{{note}}`；时间模板可用 `{{turn}}`、`{{step}}`、`{{timestamp}}`。
 - **压缩提示（1.4.17 新增）**——压缩指令不是 system prompt section，而是压缩请求末尾的一条 user 消息，因此本组件在 `llm/stream` 里改写它（`purpose='compaction'`；分片预处理 `compaction-chunk` 保持核心原文，否则每片会按整段历史的口径缩写）。`keep` = 核心原文；`custom` = 用你的模板替换，变量 `{{model}}`、`{{provider}}`、`{{turns}}`（回放消息条数）。被压缩的历史本身不受影响；「填入最近值」把上次实际指令复制进编辑器。
-- **总开关**——运行时快照整体关闭时，通过 DSH 官方的 `suppressRuntimeContext()` 扩展点压制全部 optional context；只有 required 的工作目录 section 需要显式置空。
-- **隔离**——所有默认值都是 keep/开，即**零改写**：不注册 shadow context、不挂会改写请求的 pre-step 监听器、不压制任何东西。唯一常驻的是只读 `session/event` 观察者（为每行的「最近实际注入值」入账，不改请求字节）。关闭整行（或禁用插件）后行为与原来完全一致。配置热变更在下一个模型步生效；已提交的消息永不改写（日志 append-only）。
-- **改不动的部分**——快照的包装句与「不再适用」的清除句是 DSH 核心硬编码字符串，提交点无钩子，因此整体关闭的极限 = 模型收到一次清除句后静默。
+- **检查点摘要前缀**：DSH 直接写入检查点。自定义文字位于新生成的 `<compacted-summary>` 标签内、摘要正文之前。不会替换核心固定开场白、丢弃近期消息或重写历史。
+- **总开关**：通过 `suppressRuntimeContext()` 压制可选内容。新版 DSH 会恢复必需的工作目录，实际内容以提交后的快照为准。
+- **隔离**：默认保留原文；关闭组件后不重写请求。已提交的消息不会回写。
+- **固定文案**：快照的包装句与清除句由 DSH 核心生成，不能在这里替换。
 
 #### 全部注入通道与最近值（1.4.7)
 
@@ -119,7 +128,7 @@ DSH 的一组可独立开关的增强组件。组件以一个 Cordis bundle 发�
 
 ### 从 GitHub Release tarball 安装
 
-Git 仓库有意不追踪 `lib/`、`test/` 和其他生成/开发文件。因此，从 GitHub 发布的 tarball 是 GitHub 渠道的推荐安装源：
+Git 不包含生成的 `lib/`。请从已发布的 Release 下载构建包。以下以已发布的 1.5.0 为例，1.6.0 本地构建不代表已经发布：
 
 ```powershell
 dsh plugin --profile web add https://github.com/SnifferCaptain/dsh-polish/releases/download/v1.5.0/dsh-polish-1.5.0.tgz
@@ -147,6 +156,7 @@ dsh plugin --profile web add dsh-polish@latest
 ```powershell
 npm run build:client
 npm run check:client
+npm test
 npm run pack:release
 ```
 
@@ -156,11 +166,11 @@ npm run pack:release
 
 ### 发布包边界
 
-npm 包使用 `package.json` 的 `files` 白名单，而不是把整个仓库打进去。包内只保留运行时需要的内容：Host / Client 构建产物、组件 Host 入口、`cordis.patch.yml`、随包发布的 skills 和两个 README。
+npm 包使用 `package.json` 的 `files` 白名单，而不是把整个仓库打进去。包内只保留运行时需要的内容：Host / Client 构建产物、组件 Host 入口、`cordis.patch.yml`、随包发布的 skills、兼容性记录和两个 README。
 
 以下内容不进入 npm tarball 和/或 Git 仓库：
 
-- `test/`：本地回归测试，不提交到公开 Git 仓库；
+- `test/`：兼容性和智能界面回归用例随源码维护，不进入发布包；旧版维护者夹具仅在本地保留；
 - `src/`：Client 源码，仅在源码仓库中维护；
 - `scripts/`：构建脚本，仅在源码 checkout 中使用；
 - `lib/`：打包前本地生成，进入 npm/Release tarball，但不提交到 Git；
@@ -170,9 +180,9 @@ npm 包使用 `package.json` 的 `files` 白名单，而不是把整个仓库打
 
 ## 兼容性
 
-当前包声明的运行环境：
+1.6 对照了从 `0.2.1-rc.5` 到 `0.4.0-rc.2` 的 23 个 npm 版本的相关接口。四个代表版本运行了真实提示词与工具装配器，交互提交测试使用模拟的消息接收端。详见[兼容性记录](COMPATIBILITY.md)。这不等于每个版本都做过桌面端实机测试。
 
-- DSH：`>=0.2.0-rc.1 <0.3.0`；
+- DSH：`>=0.2.0-rc.1 <=0.4.0-rc.2`；
 - Node.js：使用 DSH 提供的 Node.js / pnpm 环境构建；
 - `@deepseek-ai/dsh-client-ui-chat`、`@deepseek-ai/dsh-home-paths`、`@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-tools` 为可选 peer dependency，由 DSH 运行环境提供。
 
@@ -211,7 +221,7 @@ npm run check:client
 
 ### 测试
 
-测试保留在维护者的本地 `test/` 目录中，不提交到公开 Git 仓库，也不包含在发布包里。在维护者的 checkout 中运行完整测试：
+先构建，再执行下列命令。维护者若有旧版私有夹具，可另跑 `npm run test:local`。
 
 ```powershell
 npm test
@@ -239,7 +249,7 @@ npm run pack:release
 - 对最终包扫描个人路径、凭据和开发文件；
 - 在干净 DSH profile 中安装 tarball，并验证 `application: applied` 与实际页面行为。
 
-当前包版本：**v1.5.0**。发布历史以 Git tags 为准。
+当前包版本：**v1.6.0**。发布历史以 Git tags 为准。
 
 ## 已知边界
 

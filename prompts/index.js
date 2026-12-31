@@ -1,3 +1,5 @@
+import { describeTools, describeSdk, installToolPresentation } from './tool-presentation.js'
+import { isSummaryInstruction, prefixSummary } from './checkpoint.js'
 import z from '@deepseek-ai/schemastery'
 
 /**
@@ -18,8 +20,8 @@ import z from '@deepseek-ai/schemastery'
  *       界面里有显式提示，默认用附加模式。
  *   section 的 text 是「每次装配时求值」的闭包：它实时读本行设置里
  *   当前激活条目的 content —— 所以编辑内容不需要重新注册；只有
- *   激活项 id 或 mode 变化才重新注册（注册/注销由 1s 轮询驱动，与
- *   mode-switch 同一范式）。
+ *   激活项、模式或 persona 能力变化才重新注册。由设置更新、Agent 生命周期、
+ *   预设元数据刷新驱动，不轮询。DSH 在装配水幕之前已对 section 求值。
  *
  *   模板变量（1.4.1）：{{model}}（当前模型名）/ {{provider}}（提供方）
  *   由本组件在 section text 求值时**自己**代入——值取自装配 context 的
@@ -52,15 +54,13 @@ import z from '@deepseek-ai/schemastery'
  *   目的：不改变工具定义（parameters/行为/执行），只改写模型看到的工具
  *   **描述文本**，借此控制模型的调用意愿（例：给 create_goal 追加「仅当
  *   用户在当前消息中明确要求时才允许创建目标」，抑制模型自行其是）。
- *   落点：同一条 system-prompt/assemble 水幕——PromptAssembly 按设计就带
- *   tools（ToolSchema[]，description 是 wire 字段），水幕监听器被官方实践
- *   文档允许「重写」（只有增删工具才禁止走这里）。监听器在 next() 之后：
- *   先 capture（工具列表捕获的是**原始**描述，给用户参照），再把
- *   toolPrompts 里配置过的工具 description 按模式改写后返回。
+ *   旧版直接改写 PromptAssembly.tools；新版在 provider 读取本次装配的
+ *   toolSet / toolStep 时投影描述，在求值 section 前恢复原对象。执行、准入、
+ *   目录和会话日志各走核心原有路径。PTC 普通工具只在 tools:sdk 中展示。
  *   · append（默认）：原描述 + 空行 + 用户文本；replace：整份换掉原描述。
  *   · 每次装配实时读本行设置（与 section 文本同范式）——保存后下一次
  *     模型调用即生效，无需重启；空文本 = 该工具不改动（原样通过）。
- *   · 工具提示页通过 Client fetch 路由读取 ctx.tools.schemas()
+ *   · 工具提示页通过 Client fetch 路由读取 schemas / getAll 的跨预设并集，
  *     不依赖 session 探测，也不写入 volatile toolPreview。
  *
  * —— renderPrompt 的取用 ——
@@ -90,28 +90,7 @@ import z from '@deepseek-ai/schemastery'
  * 没有任何改动时返回原数组（同一引用），调用方据此决定是否换 assembly。
  */
 export function applyToolPrompt(tools, overrides, mode) {
-  if (!Array.isArray(tools) || tools.length === 0) return tools
-  if (!overrides || typeof overrides !== 'object') return tools
-  var replace = mode === 'replace'
-  var out = null
-  var lastIdx = -1
-  for (var i = 0; i < tools.length; i++) {
-    var tool = tools[i]
-    if (!tool || typeof tool.name !== 'string') continue
-    var text = overrides[tool.name]
-    if (typeof text !== 'string' || text.trim() === '') continue
-    var base = typeof tool.description === 'string' ? tool.description : ''
-    var next = replace ? text : base ? base + '\n\n' + text : text
-    if (out === null) {
-      out = []
-      for (var k = 0; k < i; k++) out.push(tools[k])
-    }
-    out.push(Object.assign({}, tool, { description: next }))
-    lastIdx = i
-  }
-  if (out === null) return tools
-  for (var j = lastIdx + 1; j < tools.length; j++) out.push(tools[j])
-  return out
+  return describeTools(tools, overrides, mode)
 }
 
 export const Config = z.object({
@@ -150,8 +129,8 @@ export const Config = z.object({
   toolPromptMode: z.string().default('append').volatile(),
   /** 1.4.36：工具提示词「应用到模式」。列表里没有的模式完全不改写工具描述（DSH 原样）。
    *  用途：插件反复插拔时，未勾选模式的会话提示词不会跟着来回变，保住缓存命中。
-   *  默认四个模式全选 = 与 1.4.35 行为一致。运行期由客户端写入，因此 volatile。 */
-  toolPromptModes: z.array(z.string()).default(['standard', 'ptc', 'cordis', 'minimal']).volatile(),
+   *  缺省 = 所有模式（含以后添加的预设）；显式 [] = 无。数组 schema 本身会默认到 []。 */
+  toolPromptModes: z.array(z.string()).default(void 0).volatile(),
   /** 运行时通道（volatile）：水幕捕获的提示词两层结构（均不含工具 section）。
    *  effective/defaultText = 最终形态（非工具 section 的 renderPrompt 渲染）；
    *  effectiveTemplate/defaultTemplate = 模板层（同一批 section 原始 text，
@@ -172,7 +151,7 @@ export const Config = z.object({
   /** 按 agent preset 分桶的最新预览；preview 保留为 standard/旧客户端兼容镜像。 */
   previewByPreset: z.dict(z.any()).default({}).volatile(),
   /**
-   * 0.4.91：4 个内置模板（每模式一个）的**真实内容**——宿主直接从 DSH 自己的
+   * 每个已声明预设默认模板的**真实内容**——宿主直接从 DSH 自己的
    * preset 定义里读出来（readDocument 拿 persona 行 + preset scope 装配拿整份
    * 提示词），不需要任何一次模型调用。客户端用它做「无探测预览」。
    */
@@ -228,10 +207,7 @@ export const Config = z.object({
       // purpose=compaction 请求末尾那条 user 指令替换成 template（变量
       // {{model}}/{{provider}}/{{turns}} 实时代入，未知变量原样保留）。
       compaction: z.object({ mode: z.string().default('keep'), template: z.string().default('') }).default({}),
-      // 1.4.18：压缩检查点的前缀句。核心 frameSummary() 把
-      // CHECKPOINT_PREAMBLE + "\n\n<compacted-summary>" 写成第一条 text 块，
-      // 后面才是摘要正文。本组件在 agent/pre-step 里只换前缀句，标签与摘要
-      // 正文原样保留（结构不变，模型看到的仍是同一份检查点）。
+      // 核心直接提交检查点，前缀只能写入最终摘要流，保留核心开场白与最近消息。
       checkpoint: z.object({ mode: z.string().default('keep'), template: z.string().default('') }).default({}),
     })
     .default({})
@@ -338,7 +314,7 @@ export function apply(ctx, config) {
   // 永不抛错、永不改变 API 可用性（fail-open）。
   var TEMPLATE_VARIABLES = {
     model: function (context) {
-      var options = context && context.agent && context.agent.options
+      var options = context && (context.modelSelection || (context.agent && context.agent.options))
       if (!options || options.model === undefined || options.model === null) {
         // 1.4.17：无 agent 的装配（preset scope 的预览/探测）也要能解析
         // {{model}}，否则页面预览会把占位符原样显示成「解析失败」。
@@ -350,7 +326,7 @@ export function apply(ctx, config) {
       return v.length > 0 ? v : undefined
     },
     provider: function (context) {
-      var options = context && context.agent && context.agent.options
+      var options = context && (context.modelSelection || (context.agent && context.agent.options))
       if (!options || options.provider === undefined || options.provider === null) {
         var fallback = ctxDefaultRoute()
         if (fallback && fallback.provider) return String(fallback.provider)
@@ -441,20 +417,34 @@ export function apply(ctx, config) {
   // 一并丢掉（DSH 只保留 complete 段），模型就看不到 SDK 与「只能调 run_code」。
   var PTC_ONLY_SECTION = 'tools:ptc-only'
   var PTC_SDK_SECTION = 'tools:sdk'
-  function isPtcReplace(presetId, spec) {
-    return presetId === 'ptc' && !!spec && spec.mode === 'replace'
+  function hasPtcSections(sections) {
+    // DSH 0.4 在没有 toolStep 的预览装配中也会注册两个 section，但其 text 可为空。
+    return sections.some(function (s) { return s && (s.name === PTC_ONLY_SECTION || s.name === PTC_SDK_SECTION) })
   }
-  var BUILTIN_MODES = [
-    { id: 'standard', label: 'standard 默认模板' },
-    { id: 'ptc', label: 'ptc 默认模板' },
-    { id: 'cordis', label: 'cordis 默认模板' },
-    { id: 'minimal', label: 'minimal 默认模板' },
-  ]
-  // 内置模板的静态缓存：presetId -> {persona, text, template, at}
-  var builtinCache = {}
-  var builtinRefreshBusy = false
-  var builtinRefreshAt = 0
-  var BUILTIN_TTL_MS = 30000
+
+  function isPtcReplace(presetId, spec, agent) {
+    if (!spec || spec.mode !== 'replace') return false
+    // 一个 live agent 可保留比当前 roster 更早的 preset revision。
+    try {
+      if (agent && agent.ctx && typeof ctx.agentPresets.inspectCompositions === 'function') {
+        var composition = ctx.agentPresets.inspectCompositions(agent.ctx)[0]
+        if (composition && composition.id === presetId) {
+          var modules = composition.modules.map(function (row) { return row.moduleName })
+          if (modules.includes('@deepseek-ai/dsh-tool-executor-ptc') || modules.includes('@deepseek-ai/dsh-tool-registry-ptc')) return true
+          if (modules.includes('@deepseek-ai/dsh-tool-executor-native') || modules.includes('@deepseek-ai/dsh-tool-registry-native')) return false
+        }
+      }
+    } catch (error) {}
+    var entry = builtinCache[presetId]
+    // 仅在旧版宿主暂无任何元数据时沿用旧 ptc 预设的安全默认值。
+    return entry && typeof entry.ptc === 'boolean' ? entry.ptc : presetId === 'ptc'
+  }
+
+  var presetRoster = []
+  var builtinCache = Object.create(null)
+  var builtinLoads = new Map()
+  var promptsDisposed = false
+  var rosterRefresh = null
   // 0.4.92：单步超时（内置模板解析的任何一步都不得拖住发布）
   var BUILTIN_STEP_TIMEOUT_MS = 4000
   // 探测（装配 preset scope）用的 scope key：这些装配不是某个 agent 的装配，
@@ -633,32 +623,14 @@ export function apply(ctx, config) {
     return null
   }
 
-  /** 这个 section 是不是本组件自己的（内置模板文本里不能含它）。
-   *  context = 本次装配的 context（可选）：section text 求值时已把
-   *  {{model}}/{{provider}} 代入，text 可能不再逐字包含原始模板 ——
-   *  用同一 context 把模板代入一遍再比（无 agent 时两者相同）。 */
+  /** 探测时按实际 Agent 注册识别本组件的 section。 */
   function isOwnSection(section, context) {
     if (!section) return false
     if (section.name === SECTION_NAME) return true
-    if (section.name === PERSONA_PREFIX_SECTION) {
-      var value = findValue()
-      var spec = null
-      try {
-        spec = currentSpec('standard')
-      } catch (error) {}
-      var content = spec && typeof spec.content === 'string' ? spec.content : ''
-      if (!content) return false
-      var text = String(section.text || '')
-      if (text.indexOf(content) >= 0) return true
-      var resolved
-      try {
-        resolved = interpolateTemplate(content, context)
-      } catch (error) {
-        resolved = content
-      }
-      if (resolved !== content && text.indexOf(resolved) >= 0) return true
-    }
-    return false
+    var agent = context && context.agent
+    var reg = agent && registeredByAgent.get(agent.id)
+    // preset scope 没有我们的 persona 注册；原 persona 恰好包含模板文本也不能误删。
+    return !!(reg && reg.name === PERSONA_PREFIX_SECTION && section.name === reg.name)
   }
 
   /** 在一个 scope 里装配一次提示词并抽出非工具 section（不调模型）。 */
@@ -678,7 +650,16 @@ export function apply(ctx, config) {
         if (isOwnSection(sec, aCtx)) continue
         if (typeof sec.text === 'string' && sec.text.length > 0) body.push(sec)
       }
-      return { text: renderSections(body, (assembly && assembly.variables) || {}), template: joinRaw(body) }
+      var persona = sections.find(function (s) { return s && s.name === PERSONA_PREFIX_SECTION })
+      var rule = sections.find(function (s) { return s && s.name === PTC_ONLY_SECTION })
+      return {
+        text: renderSections(body, (assembly && assembly.variables) || {}),
+        template: joinRaw(body),
+        // 老版本不返回 complete 标志，但只留下唯一一段 complete persona。
+        persona: persona ? { prefix: persona.text, complete: persona.complete === true || sections.length === 1 } : null,
+        ptc: hasPtcSections(sections) || !!(assembly && Array.isArray(assembly.tools) && assembly.tools.some(function (s) { return s.name === 'run_code' })),
+        rule: rule && typeof rule.text === 'string' ? rule.text.trim() : '',
+      }
     })()
     return p.finally(function () {
       try {
@@ -714,9 +695,9 @@ export function apply(ctx, config) {
         var key = null
         try {
           var own = scopeMod.scopeOf(agent.ctx)
-          key = typeof scopeMod.scopeParentOf === 'function' ? scopeMod.scopeParentOf(own) : own
+          if (typeof scopeMod.scopeParentOf === 'function') key = scopeMod.scopeParentOf(own)
         } catch (error) {}
-        if (!key) key = scopeKeyOfCtx(agent.ctx)
+        // 不得回退到 agent 自己的 scope，否则会把已覆盖的 persona 写进默认模板。
         if (!key) continue
         var assembled = await withBuiltinTimeout(assembleInScope(key), null)
         if (assembled && assembled.text) return assembled
@@ -726,8 +707,9 @@ export function apply(ctx, config) {
     var lease = null
     var leaseKey = null
     try {
-      lease = await withBuiltinTimeout(ctx.agentPresets.acquireScope(presetId), null)
-      if (!lease) return null
+      // 调用方对整个 assemblePresetPrompt 限时。即使超时，迟到的 lease 也会进 finally。
+      lease = await ctx.agentPresets.acquireScope(presetId)
+      if (!lease || promptsDisposed) return null
       leaseKey = lease.key
       if (!leaseKey) return null
       return await withBuiltinTimeout(assembleInScope(leaseKey), null)
@@ -742,70 +724,90 @@ export function apply(ctx, config) {
     }
   }
 
-  /** 刷新 4 个内置模板的静态内容（30s 一次；用户改了 preset 会跟着变）。 */
-  async function refreshBuiltins() {
-    if (builtinRefreshBusy) return
-    builtinRefreshBusy = true
+  // 读取注册表而非固定模式名单；Host 的 list() 在一些版本上不带 isDefault。
+  async function readPresetRoster() {
+    var registry = ctx.agentPresets
+    var roster = typeof registry.remoteExportList === 'function'
+      ? await registry.remoteExportList()
+      : await registry.list()
+    var rows = Array.isArray(roster) ? roster : roster && roster.presets
+    if (!Array.isArray(rows)) throw new Error('Preset roster unavailable')
+    return rows.filter(function (row) { return row && typeof row.id === 'string' && row.id }).map(function (row) {
+      var mode = { id: row.id }
+      if (typeof row.name === 'string') mode.name = row.name
+      if (typeof row.broken === 'string') mode.broken = row.broken
+      if (typeof row.isDefault === 'boolean') mode.isDefault = row.isDefault
+      return mode
+    })
+  }
+
+  // 以实际装配为准：它已解析条件、!!js 和作用域覆盖，旧版还能根据唯一 persona
+  // 判断 complete。只有无法装配时才回退到文档，绝不执行文档中的表达式。
+  async function loadBuiltin(mode) {
+    var document = null
     try {
-      var next = {}
-      for (var i = 0; i < BUILTIN_MODES.length; i++) {
-        var mode = BUILTIN_MODES[i]
-        var persona = null
-        try {
-          if (ctx.agentPresets && typeof ctx.agentPresets.readDocument === 'function') {
-            var doc = await withBuiltinTimeout(ctx.agentPresets.readDocument(mode.id), null)
-            if (doc && typeof doc.content === 'string') persona = readPersonaRow(doc.content)
-          }
-        } catch (error) {}
-        var assembled = await withBuiltinTimeout(assemblePresetPrompt(mode.id), null)
-        var text = assembled && assembled.text ? assembled.text : ''
-        var template = assembled && assembled.template ? assembled.template : ''
-        var source = text ? 'assemble' : ''
-        // 装配没拿到 persona（preset scope 的层级与预期不同）→ 退回 persona 前缀，
-        // 并如实标注来源（不谎称是整份提示词）。
-        var personaText = persona && typeof persona.prefix === 'string' ? persona.prefix : ''
-        if (personaText && text && text.indexOf(personaText) < 0) {
-          text = ''
-          template = ''
-          source = ''
-        }
-        if (!text && personaText) {
-          text = personaText
-          template = personaText
-          source = 'persona'
-        }
-        next[mode.id] = {
-          persona: persona,
-          text: text,
-          template: template,
-          source: source,
-          at: Date.now(),
-        }
-        // 0.4.92：每解析完一个模式就发布一次——一个模式卡住不影响其余三个。
-        builtinCache = Object.assign({}, builtinCache, next)
-        publishBuiltins()
-      }
-      builtinCache = next
-      builtinRefreshAt = Date.now()
-      publishBuiltins()
-    } catch (error) {
-    } finally {
-      builtinRefreshBusy = false
+      if (typeof ctx.agentPresets.readDocument === 'function') document = withBuiltinTimeout(ctx.agentPresets.readDocument(mode.id), null)
+    } catch (error) {}
+    var assembled = await withBuiltinTimeout(assemblePresetPrompt(mode.id), null)
+    var doc = await document
+    var content = doc && typeof doc.content === 'string' ? doc.content : ''
+    if (promptsDisposed || (!assembled && !content)) return
+    var persona = assembled && assembled.persona || readPersonaRow(content)
+    var prefix = persona && persona.prefix || ''
+    var previous = builtinCache[mode.id]
+    var ptc = assembled ? assembled.ptc : previous && previous.ptc
+    if (!assembled && /@deepseek-ai\/dsh-tool-(?:executor|registry)-ptc\b|^\s*mode:\s*['"]?ptc['"]?\s*$/m.test(content)) ptc = true
+    var next = {
+      [mode.id]: {
+        persona: persona,
+        ptc: ptc,
+        text: assembled && assembled.text || prefix,
+        template: assembled && assembled.template || prefix,
+        source: assembled && assembled.text ? 'assemble' : prefix ? 'persona' : '',
+      },
+    }
+    builtinCache = Object.assign(Object.create(null), builtinCache, next)
+    if (!previous && presetRoster.length) publishBuiltins()
+    if (!previous || previous.ptc !== ptc || !!(previous.persona && previous.persona.complete) !== !!(persona && persona.complete)) {
+      syncAgentSections(mode.id)
     }
   }
 
-  /** 四个内置模板的当前内容（快照；路由与设置通道共用）。 */
+  function refreshBuiltin(mode) {
+    if (mode.broken || promptsDisposed) return
+    if (!builtinLoads.has(mode.id)) {
+      var load = loadBuiltin(mode).finally(function () { builtinLoads.delete(mode.id) })
+      builtinLoads.set(mode.id, load)
+    }
+    return builtinLoads.get(mode.id)
+  }
+
+  // 同时打开的页面共用一次刷新；不会有其中一方抢先读到尚未装配的空结果。
+  function refreshBuiltins() {
+    if (rosterRefresh) return rosterRefresh
+    rosterRefresh = (async function () {
+      var rows = await withBuiltinTimeout(readPresetRoster(), null)
+      if (!rows) throw new Error('Preset roster unavailable')
+      if (promptsDisposed) return
+      presetRoster = rows
+      await Promise.allSettled(rows.map(refreshBuiltin))
+      if (!promptsDisposed) publishBuiltins()
+    })().finally(function () { rosterRefresh = null })
+    return rosterRefresh
+  }
+
+  /** 当前所有预设的默认模板快照（路由与设置通道共用）。 */
   function builtinsSnapshot() {
     var out = []
-    for (var i = 0; i < BUILTIN_MODES.length; i++) {
-      var mode = BUILTIN_MODES[i]
-      var entry = builtinCache[mode.id] || {}
+    for (var i = 0; i < presetRoster.length; i++) {
+      var mode = presetRoster[i]
+      var entry = mode.broken ? {} : builtinCache[mode.id] || {}
       var persona = entry.persona || null
       var complete = !!(persona && persona.complete)
       out.push({
         id: 'builtin:' + mode.id,
         mode: mode.id,
-        label: mode.label,
+        label: (mode.name || mode.id) + ' 默认模板',
         text: typeof entry.text === 'string' ? entry.text : '',
         template: typeof entry.template === 'string' ? entry.template : '',
         persona: persona && typeof persona.prefix === 'string' ? persona.prefix : '',
@@ -830,23 +832,13 @@ export function apply(ctx, config) {
     } catch (error) {}
   }
 
-  function scheduleBuiltinRefresh() {
-    if (builtinRefreshBusy) return
-    if (Date.now() - builtinRefreshAt < BUILTIN_TTL_MS) return
-    builtinRefreshAt = Date.now()
-    try {
-      var promise = refreshBuiltins()
-      if (promise && typeof promise.catch === 'function') promise.catch(function () {})
-    } catch (error) {}
-  }
-
   // 部署版不暴露调试诊断；保留空函数以兼容写入回执调用点。
     function stampWrite(promise) {
     try {
       if (promise && typeof promise.catch === 'function') promise.catch(function () {})
     } catch (error) {}
   }
-  var lastPreviewPreset = 'standard'
+  var previewStates = new Map()
   function writePreview(patch, presetId) {
     try {
       var bucket = typeof presetId === 'string' && presetId ? presetId : 'standard'
@@ -854,7 +846,7 @@ export function apply(ctx, config) {
       var byPreset = current && current.previewByPreset && typeof current.previewByPreset === 'object' ? current.previewByPreset : {}
       var prev = byPreset[bucket] && typeof byPreset[bucket] === 'object' ? byPreset[bucket] : null
       if (prev && prev.effective === patch.effective && prev.defaultText === patch.defaultText) return
-      var nextByPreset = Object.assign({}, byPreset)
+      var nextByPreset = Object.assign(Object.create(null), byPreset)
       nextByPreset[bucket] = patch
       var update = { previewByPreset: nextByPreset }
       // 兼容旧客户端与刷新按钮：standard 继续镜像到 preview。
@@ -869,15 +861,8 @@ export function apply(ctx, config) {
   }
   // ---- 水幕捕获：每次装配拆两层（模板 / 最终形态，均不含工具 section），
   //      变化才写回。
-  var lastEffective = null
-  var lastDefault = null
-  var activeMode = ''
-
-  // 提示词文本使用 5s 稳定门控：首次捕获立即显示，候选内容需连续
-  // 观察满 5s 才替换预览，避免装配过程中的短暂中间态污染页面。
+  // 各预设独立稳定门控，避免不同模式的首个预览或相同模板相互抵消。
   var PROMPTS_STABLE_MS = 5000
-  var previewCandidatePair = null // 候选文本对（effective + defaultText）
-  var previewCandidateAt = 0
 
   /**
    * Read a stable catalog without touching live Agents or sessions.
@@ -887,41 +872,41 @@ export function apply(ctx, config) {
    */
   async function readToolCatalog() {
     var raw = []
-    try {
-      if (ctx.tools && typeof ctx.tools.schemas === 'function') {
-        var globalSchemas = ctx.tools.schemas()
-        if (Array.isArray(globalSchemas)) raw = raw.concat(globalSchemas)
+    var configured = Object.keys(findValue()?.toolPrompts || {})
+    function collect(scope) {
+      var tools = ctx.tools
+      var list = typeof tools.schemas === 'function' ? tools.schemas(scope) : tools.getAll(scope)
+      if (!Array.isArray(list)) return
+      raw = raw.concat(list)
+      // A PTC root only lists run_code. Recover previously configured names
+      // through the public scoped lookup, even if no native preset exposes them.
+      if (typeof tools.getRegistration === 'function' && list.some(tool => tool.name === 'run_code')) {
+        for (var name of configured) {
+          var binding = tools.getRegistration(name, scope)
+          if (binding) raw.push(binding)
+        }
       }
-    } catch (error) {}
+    }
+    async function collectPreset(presetId) {
+      var lease = await ctx.agentPresets.acquireScope(presetId)
+      try {
+        if (lease?.key && !promptsDisposed) collect(lease.key)
+      } finally {
+        await lease?.[Symbol.asyncDispose]?.()
+      }
+    }
+    try { collect(undefined) } catch (error) {}
     try {
-      if (ctx.agentPresets && typeof ctx.agentPresets.list === 'function' && typeof ctx.agentPresets.acquireScope === 'function') {
+      if (typeof ctx.agentPresets?.acquireScope === 'function') {
         var presets = await withBuiltinTimeout(ctx.agentPresets.list(), [])
-        if (Array.isArray(presets)) {
-          for (var p = 0; p < presets.length; p++) {
-            var preset = presets[p]
-            var presetId = preset && typeof preset.id === 'string' ? preset.id : ''
-            if (!presetId) continue
-            var lease = null
-            try {
-              lease = await withBuiltinTimeout(ctx.agentPresets.acquireScope(presetId), null)
-              if (lease && lease.key && ctx.tools && typeof ctx.tools.schemas === 'function') {
-                var scopedSchemas = ctx.tools.schemas(lease.key)
-                if (Array.isArray(scopedSchemas)) raw = raw.concat(scopedSchemas)
-              }
-            } catch (error) {
-              // One broken preset must not hide the global or other preset tools.
-            } finally {
-              if (lease && typeof lease[Symbol.asyncDispose] === 'function') {
-                try {
-                  await lease[Symbol.asyncDispose]()
-                } catch (disposeError) {}
-              }
-            }
-          }
+        for (var preset of presets) {
+          if (!preset?.id || preset.broken) continue
+          // Time out the complete operation so even a late lease gets released.
+          await withBuiltinTimeout(collectPreset(preset.id), null)
         }
       }
     } catch (error) {}
-    var seen = {}
+    var seen = Object.create(null)
     var list = []
     for (var i = 0; i < raw.length; i++) {
       var tool = raw[i]
@@ -1005,41 +990,14 @@ export function apply(ctx, config) {
   function capture(assembly, context) {
     var sections = assembly && Array.isArray(assembly.sections) ? assembly.sections : []
     var variables = assembly && assembly.variables ? assembly.variables : {}
-    var capturePreset = 'standard'
-    var captureMode = ''
-    try {
-      // 0.4.90 根因：composedPreset(context.scope) 恒为 undefined。assemble 传入的
-      // context.scope 就是 agent 本身（assembleContextFor 里 scope: agent），它是
-      // scope key 而不是 context；scopeOf 只认带 kScope 标签的 context，读不到 agent，
-      // 于是 composedPreset 永远落空、capturePreset 恒为 'standard'，所有 preset 的
-      // 预览都挤进 standard 桶（极简看起来跟其它模式一样）。改从会话 header 的
-      // agentPreset（创建时按 preset 选择写入、持久化在 jsonl 里）取当前 preset。
-      var agent = context && context.agent
-      var sessionHeader = agent && agent.session && agent.session.header
-      var headerPreset = sessionHeader && sessionHeader.agentPreset
-      if (typeof headerPreset === 'string' && headerPreset) {
-        capturePreset = headerPreset
-      } else if (context && context.scope && ctx.agentPresets) {
-        var scopedPreset = ctx.agentPresets.composedPreset(context.scope)
-        if (typeof scopedPreset === 'string' && scopedPreset) capturePreset = scopedPreset
-      }
-      var captureSpec = currentSpec(capturePreset)
-      captureMode = captureSpec ? captureSpec.mode : ''
-    } catch (error) {}
-    lastPreviewPreset = capturePreset
-    // 0.4.91：「整份替换」不再另起一个 complete section，而是**同名顶替**
-    // deployment:persona-prefix —— 所以「我的 section」有两种名字，靠文本内容
-    // 区分（preset 自己的 persona 与我的文本内容不同）。
-    var captureSpec = null
-    try {
-      captureSpec = currentSpec(capturePreset)
-    } catch (error) {}
-    var mineName = SECTION_NAME
-    if (captureSpec && !isPtcReplace(capturePreset, captureSpec) && (captureSpec.mode === 'replace' || personaIsComplete(capturePreset))) {
-      mineName = PERSONA_PREFIX_SECTION
-    }
+    var capturePreset = presetOfContext(context)
+    var captureSpec = currentSpec(capturePreset)
+    var captureMode = captureSpec ? captureSpec.mode : ''
+    var ptcReplace = isPtcReplace(capturePreset, captureSpec, context && context.agent)
+    var mineName = captureSpec && ((!ptcReplace && captureMode === 'replace') || personaIsComplete(capturePreset))
+      ? PERSONA_PREFIX_SECTION : SECTION_NAME
     var ptcRule = ''
-    if (isPtcReplace(capturePreset, captureSpec)) {
+    if (ptcReplace) {
       for (var pi = 0; pi < sections.length; pi++) {
         if (sections[pi] && sections[pi].name === PTC_ONLY_SECTION && typeof sections[pi].text === 'string') ptcRule = sections[pi].text.trim()
       }
@@ -1093,37 +1051,19 @@ export function apply(ctx, config) {
       vars = variableList(variables)
     } catch (error) {}
     var pair = effective + '\u001f' + defaultText
-    if (effective === lastEffective && defaultText === lastDefault) {
-      // 已入库文本被再次观察到 → 打断候选计数（否则 A/B 交替捕获会在中途被
-      // 采纳）。
-      previewCandidatePair = null
-      previewCandidateAt = 0
+    var state = previewStates.get(capturePreset)
+    if (state && state.shown === pair) {
+      state.candidate = null
       return
     }
-    if (lastEffective === null) {
-      // 首次捕获：立即写入。
-      lastEffective = effective
-      lastDefault = defaultText
-      writePreview(buildPreviewPatch(effective, defaultText, effectiveTemplate, defaultTemplate, vars), capturePreset)
+    if (state && state.candidate !== pair) {
+      state.candidate = pair
+      state.since = Date.now()
       return
     }
-    if (pair === previewCandidatePair) {
-      // 候选文本再次被观察到：连续计数从首次观察起算，满 PROMPTS_STABLE_MS
-      // 才写回（用当前捕获的最新模板/变量值写入）。
-      if (Date.now() - previewCandidateAt >= PROMPTS_STABLE_MS) {
-        lastEffective = effective
-        lastDefault = defaultText
-        writePreview(buildPreviewPatch(effective, defaultText, effectiveTemplate, defaultTemplate, vars), capturePreset)
-        previewCandidatePair = null
-        previewCandidateAt = 0
-      }
-      return
-    }
-    // 新候选（或替换旧候选）：开始新的连续计数。注意此处**不**移动
-    // lastEffective/lastDefault——候选尚未入库；shown 文本被再次捕获时由上方
-    // 早退分支打断本候选的计数。
-    previewCandidatePair = pair
-    previewCandidateAt = Date.now()
+    if (state && Date.now() - state.since < PROMPTS_STABLE_MS) return
+    previewStates.set(capturePreset, { shown: pair, candidate: null })
+    writePreview(buildPreviewPatch(effective, defaultText, effectiveTemplate, defaultTemplate, vars), capturePreset)
   }
 
   function buildPreviewPatch(effective, defaultText, effectiveTemplate, defaultTemplate, vars) {
@@ -1137,22 +1077,28 @@ export function apply(ctx, config) {
     }
   }
 
-  /** 0.4.45：按本行设置改写工具描述（fail-soft：任何异常原样放行）。
-   *  每次装配实时读设置——客户端保存后下一次模型调用即生效。 */
-  function rewriteToolDescriptions(assembly, context) {
-    if (!assembly || !Array.isArray(assembly.tools) || assembly.tools.length === 0) return assembly
+  function toolPolicy(context) {
+    if (isProbeAssembly(context)) return null
     var value = findValue()
-    if (!value || value.enabled === false) return assembly
-    // 1.4.36：应用到模式。没有 agent 的装配（无法判定模式）保持原行为。
-    if (context && context.agent) {
-      var modes = Array.isArray(value.toolPromptModes) ? value.toolPromptModes : PRESET_IDS
-      if (modes.indexOf(presetOfContext(context)) < 0) return assembly
-    }
-    var overrides = value.toolPrompts && typeof value.toolPrompts === 'object' ? value.toolPrompts : null
+    if (!value || value.enabled === false || !value.toolPrompts || !Object.keys(value.toolPrompts).length) return null
+    if (context && context.agent && Array.isArray(value.toolPromptModes) && !value.toolPromptModes.includes(presetOfContext(context))) return null
     var mode = value.toolPromptMode === 'replace' ? 'replace' : 'append'
-    var tools = applyToolPrompt(assembly.tools, overrides, mode)
-    if (tools === assembly.tools) return assembly
-    return Object.assign({}, assembly, { tools: tools })
+    return { overrides: value.toolPrompts, mode: mode }
+  }
+
+  installToolPresentation(ctx, toolPolicy)
+
+  function rewriteToolDescriptions(assembly, context) {
+    var policy = toolPolicy(context)
+    if (!assembly || !policy) return assembly
+    var tools = applyToolPrompt(assembly.tools, policy.overrides, policy.mode)
+    var result = tools === assembly.tools ? assembly : { ...assembly, tools }
+    if (!Array.isArray(result.sections)) return result
+    var sdk = result.sections.find(section => section && section.name === PTC_SDK_SECTION)
+    if (!sdk) return result
+    var text = describeSdk(sdk.text, policy)
+    if (text === sdk.text) return result
+    return { ...result, sections: result.sections.map(section => section === sdk ? { ...sdk, text } : section) }
   }
 
   /** 1.4.35：ptc +「整份替换」不用 complete（那会丢掉 SDK 与 ptc 规则），而是在瀑布里
@@ -1164,13 +1110,12 @@ export function apply(ctx, config) {
       if (!sections) return assembly
       var agent = context && context.agent
       if (!agent) return assembly
-      var header = agent.session && agent.session.header
-      var presetId = header && typeof header.agentPreset === 'string' && header.agentPreset ? header.agentPreset : presetForAgent(agent)
+      var presetId = presetOfContext(context)
       var spec = currentSpec(presetId)
-      if (!isPtcReplace(presetId, spec)) return assembly
+      if (!isPtcReplace(presetId, spec, agent)) return assembly
       var mine = null
       for (var i = 0; i < sections.length; i++) {
-        if (sections[i] && sections[i].name === SECTION_NAME && typeof sections[i].text === 'string' && sections[i].text.trim() !== '') mine = sections[i]
+        if (isOwnSection(sections[i], context) && typeof sections[i].text === 'string' && sections[i].text.trim() !== '') mine = sections[i]
       }
       if (!mine) return assembly
       var kept = []
@@ -1213,23 +1158,30 @@ export function apply(ctx, config) {
 
   // ---- section 注册：共享 catalog + 每个 Agent scope 独立选择 preset。 
   var registeredByAgent = new Map()
-  var PRESET_IDS = ['standard', 'ptc', 'cordis', 'minimal']
 
-  /** 1.4.36：装配 context 对应的模式（与 capture 同源：优先 session header）。 */
+  /** scope 是 Agent，不是传给 composedPreset 的 Cordis Context。 */
   function presetOfContext(context) {
-    var agent = context && context.agent
-    var header = agent && agent.session && agent.session.header
-    if (header && typeof header.agentPreset === 'string' && header.agentPreset) return header.agentPreset
-    return presetForAgent(agent)
+    var agent = context && (context.agent || (context.scope && context.scope.ctx && context.scope))
+    return presetForAgent(agent, context && context.session)
   }
 
-  function presetForAgent(agent) {
+  function presetForAgent(agent, session) {
     try {
-      var preset = ctx.agentPresets.composedPreset(agent && agent.ctx)
-      return typeof preset === 'string' && preset ? preset : 'standard'
-    } catch (error) {
-      return 'standard'
+      var preset = agent && agent.ctx && ctx.agentPresets.composedPreset(agent.ctx)
+      if (typeof preset === 'string' && preset) return preset
+    } catch (error) {}
+    session = (agent && agent.session) || session
+    if (session) {
+      try {
+        var selected = typeof ctx.agentPresets.presetForSession === 'function'
+          ? ctx.agentPresets.presetForSession(session)
+          : ctx.sessionProjections.stateOf(session, 'agentPreset')
+        if (typeof selected === 'string' && selected) return selected
+      } catch (error) {}
+      var initial = session.header && session.header.agentPreset
+      if (typeof initial === 'string' && initial) return initial
     }
+    return 'standard'
   }
 
   function activeIdForPreset(value, presetId) {
@@ -1241,9 +1193,9 @@ export function apply(ctx, config) {
     return 'builtin:' + presetId
   }
 
-  function currentSpec(presetId) {
+  function currentSpec(presetId, value) {
     presetId = presetId || 'standard'
-    var value = findValue()
+    if (value === undefined) value = findValue()
     if (!value || value.enabled === false) return null
     var active = activeIdForPreset(value, presetId || 'standard')
     // 0.4.90：内置模板（builtin:<mode>）与旧的 'default' 语义相同——都表示
@@ -1285,17 +1237,17 @@ export function apply(ctx, config) {
   // 而每个 agent 的注册只在「该模式选了自定义模板」时存在 → 选了内置模板的
   // agent 会继承那个全局注册 → standard 的自定义文本泄漏进 ptc/cordis 会话。
   // 现在只有 per-agent 注册（选内置时内容为空）。
-  function syncAgentSection(agent) {
-    if (!agent || !agent.id || !agent.ctx || !agent.ctx.systemPrompt) return
+  function syncAgentSection(agent, value) {
+    if (promptsDisposed || !agent || !agent.id || !agent.ctx || !agent.ctx.systemPrompt) return
     var presetId = presetForAgent(agent)
-    var spec = currentSpec(presetId)
+    var spec = currentSpec(presetId, value)
     var personaComplete = personaIsComplete(presetId)
     var plan = null
     if (spec) {
-      if (isPtcReplace(presetId, spec)) {
+      if (isPtcReplace(presetId, spec, agent)) {
         // 1.4.35：ptc 整份替换 = 普通 section + 瀑布里收敛（见 prunePtcReplace），
         // 以保留 ptc 规则与 SDK。
-        plan = { name: SECTION_NAME, complete: false }
+        plan = { name: personaComplete ? PERSONA_PREFIX_SECTION : SECTION_NAME, complete: false }
       } else if (spec.mode === 'replace' || personaComplete) {
         // 顶替 persona 槽位（complete：整份提示词 = 这一段）
         plan = { name: PERSONA_PREFIX_SECTION, complete: true }
@@ -1304,29 +1256,31 @@ export function apply(ctx, config) {
         plan = { name: SECTION_NAME, complete: false }
       }
     }
-    var key =
-      presetId +
-      ':' +
-      (spec ? spec.id + ':' + spec.mode : 'builtin') +
-      ':' +
-      (plan ? plan.name : '-') +
-      ':' +
-      (personaComplete ? 'p1' : 'p0')
+    var key = JSON.stringify([presetId, spec && spec.id, spec && spec.mode, plan, personaComplete])
     var old = registeredByAgent.get(agent.id)
-    if (old && old.key === key) return
+    if (old && old.key === key && old.owner === agent.ctx) {
+      old.content = spec.content
+      return
+    }
+    if (old || spec) previewStates.delete(presetId)
     if (old) {
       disposeRegistration(old)
       registeredByAgent.delete(agent.id)
     }
     if (!spec || !plan) return
-    var reg = { key: key, id: spec.id, mode: spec.mode, presetId: presetId, agentId: agent.id, name: plan.name }
+    var reg = { key: key, id: spec.id, mode: spec.mode, presetId: presetId, owner: agent.ctx, name: plan.name, content: spec.content }
     try {
       reg.disposer = agent.ctx.systemPrompt.section({
         name: plan.name,
         order: 0,
         text: function (context) {
           var cur = currentSpec(reg.presetId)
-          if (!cur || cur.id !== reg.id || cur.mode !== reg.mode) return ''
+          // DSH 可能已在设置更新前截取旧 section 引用。旧 complete 不能返回空串：
+          // 已开始的装配保持最后一个有效快照，新装配使用更新后的注册。
+          if (!cur || cur.id !== reg.id || cur.mode !== reg.mode) {
+            if (!plan.complete) return ''
+            cur = reg
+          }
           var out
           if (reg.name === PERSONA_PREFIX_SECTION) {
             if (cur.mode === 'replace') {
@@ -1356,10 +1310,14 @@ export function apply(ctx, config) {
     } catch (error) {}
   }
 
-  function syncAgentSections() {
+  function syncAgentSections(presetId) {
+    if (promptsDisposed) return
     try {
       var list = ctx.agents.list()
-      for (var i = 0; i < list.length; i++) syncAgentSection(list[i])
+      var value = findValue()
+      for (var i = 0; i < list.length; i++) {
+        if (!presetId || presetForAgent(list[i]) === presetId) syncAgentSection(list[i], value)
+      }
     } catch (error) {}
   }
 
@@ -1370,9 +1328,21 @@ export function apply(ctx, config) {
     registeredByAgent.delete(agent.id)
   }
 
-  function syncSection() {
-    syncAgentSections()
-    scheduleBuiltinRefresh()
+  // describe() 在枚举配置时同步发出 document-updated，合并到一个微任务以避免重入。
+  var syncPending = false
+  function settingsChanged(ns) {
+    if (ns !== NS || syncPending || promptsDisposed) return
+    syncPending = true
+    queueMicrotask(function () {
+      syncPending = false
+      if (promptsDisposed) return
+      syncAgentSections()
+      var embedding = ceRead()
+      ctxSyncHost(embedding)
+      try {
+        for (var agent of ctx.agents.list()) ctxSyncAgentShadows(agent, embedding)
+      } catch (error) {}
+    })
   }
   // 0.4.93：内置模板内容的**第二条通道**——宿主路由（设置行之外）。
   // 设置行是 volatile 通道（可能被别的写入覆盖/拒绝），路由是纯读通道：
@@ -1386,7 +1356,8 @@ export function apply(ctx, config) {
         requestBody: 'buffered',
         fetch: async function () {
           try {
-            return new Response(JSON.stringify({ ok: true, builtins: builtinsSnapshot() }), {
+            await refreshBuiltins()
+            return new Response(JSON.stringify({ ok: true, presets: presetRoster, builtins: builtinsSnapshot() }), {
               status: 200,
               headers: { 'content-type': 'application/json; charset=utf-8' },
             })
@@ -1423,33 +1394,17 @@ export function apply(ctx, config) {
     var probeAgent = null
     if (presetId) {
       var scopeMod = await loadScopeModule()
-      if (scopeMod) {
-        var agents = []
-        try {
-          agents = ctx.agents && typeof ctx.agents.list === 'function' ? ctx.agents.list() : []
-        } catch (error) {}
-        for (var i = 0; i < agents.length; i++) {
-          var agent = agents[i]
-          if (!agent || !agent.ctx) continue
-          var composed = null
-          try {
-            composed = ctx.agentPresets && typeof ctx.agentPresets.composedPreset === 'function' ? ctx.agentPresets.composedPreset(agent.ctx) : null
-          } catch (error) {}
-          if (composed !== presetId) continue
-          var own = null
-          try {
-            own = scopeMod.scopeOf(agent.ctx)
-          } catch (error) {}
-          // 实时探测必须用 agent 自身 scope：scopeParentOf(own) 会退回 preset
-          // composition scope，漏掉注册在 agent.ctx 上的 dsh-polish 自定义 section。
-          var key = own
-          if (!key) key = scopeKeyOfCtx(agent.ctx)
-          if (key) {
-            agentScope = key
-            probeAgent = agent
-            break
-          }
-        }
+      var agents = []
+      try { agents = ctx.agents.list() } catch (error) {}
+      for (var i = 0; i < agents.length; i++) {
+        var agent = agents[i]
+        if (!agent || !agent.ctx || presetForAgent(agent) !== presetId) continue
+        // 无法动态导入 dsh-scope 时沿用 assembleContextFor 的 scope: agent。
+        try { if (scopeMod) agentScope = scopeMod.scopeOf(agent.ctx) } catch (error) {}
+        agentScope = agentScope || scopeKeyOfCtx(agent.ctx) || agent
+        probeAgent = agent
+        syncAgentSection(agent)
+        break
       }
     }
     if (agentScope) {
@@ -1461,14 +1416,16 @@ export function apply(ctx, config) {
       var probeSignal = probeController.signal
       probeSignals.add(probeSignal)
       var probePromise = (async function () {
-        var assembly = await ctx.systemPrompt.assemble({ scope: agentScope, signal: probeSignal })
+        var modelSelection = probeAgent.options
+        try { if (probeAgent.model) modelSelection = probeAgent.model.current() || modelSelection } catch (error) {}
+        var assembly = await ctx.systemPrompt.assemble({ scope: agentScope, signal: probeSignal, modelSelection: modelSelection })
         var sections = assembly && Array.isArray(assembly.sections) ? assembly.sections : []
         var body = []
         var bodyWithMine = []
         // 装配 context 故意不带 agent（避免触发 DSH 各 assemble 监听器的
         // agent 侧分支，如 session-reference 路由捕获）；{{model}} 的代入
         // 在下面用 live agent 的 options 事后补做，与真实请求同源。
-        var probeCtx = probeAgent ? { agent: probeAgent } : {}
+        var probeCtx = { agent: probeAgent, modelSelection: modelSelection }
         for (var i2 = 0; i2 < sections.length; i2++) {
           var sec = sections[i2]
           if (!sec) continue
@@ -1484,7 +1441,7 @@ export function apply(ctx, config) {
         var def = ''
         try {
           eff = mode === 'replace' ? (spec ? String(spec.content || '') : '') : renderSections(bodyWithMine, variables)
-          if (isPtcReplace(presetId, spec)) {
+          if (isPtcReplace(presetId, spec, probeAgent)) {
             // 1.4.35：ptc 整份替换会自动保留 tools:ptc-only（用户文本已含则不重复）。
             for (var pj = 0; pj < sections.length; pj++) {
               var ruleSec = sections[pj]
@@ -1531,9 +1488,9 @@ export function apply(ctx, config) {
           preset: presetId,
           source: 'agent-scope',
           effective: rawResult.effective || '',
-          defaultText: rawResult.defaultText || '',
+          defaultText: rawResult.defaultText || builtinTextFor(presetId),
           template: rawResult.template || '',
-          defaultTemplate: rawResult.defaultTemplate || '',
+          defaultTemplate: rawResult.defaultTemplate || builtinTemplateFor(presetId),
           variables: rawResult.variables || [],
           updatedAt: Date.now(),
         }
@@ -1547,8 +1504,12 @@ export function apply(ctx, config) {
     var eff2 = ''
     var tpl2 = ''
     if (spec && mode === 'replace') {
-      eff2 = content
-      tpl2 = content
+      var rule = presetResult && presetResult.rule
+      eff2 = rule && !content.includes(rule) ? content + '\n\n' + rule : content
+      tpl2 = eff2
+    } else if (spec && content && presetResult && presetResult.persona && presetResult.persona.complete) {
+      eff2 = dshDefault + '\n\n' + content
+      tpl2 = dshTemplate + '\n\n' + content
     } else if (spec && content) {
       eff2 = content + (dshDefault ? '\n\n' + dshDefault : '')
       tpl2 = content + (dshTemplate ? '\n\n' + dshTemplate : '')
@@ -1634,32 +1595,42 @@ export function apply(ctx, config) {
   ctx.effect(
     function () {
       stopCapture = ctx.on('system-prompt/assemble', onAssemble)
-              var stopAgentCreated = null
-       var stopAgentDisposed = null
-       var stopPresetSelected = null
-       if (ctx.agents && ctx.agentPresets) {
-         stopAgentCreated = ctx.on('agent/created', function (payload) {
-           if (payload && payload.agent) syncAgentSection(payload.agent)
-         })
-         stopAgentDisposed = ctx.on('agent/disposed', function (payload) {
-           if (payload && payload.agent) unregisterAgent(payload.agent)
-         })
-         stopPresetSelected = ctx.on('agent-preset/selected', function (sessionId) {
-           try {
-             var agent = ctx.agents.get(sessionId)
-             if (agent) syncAgentSection(agent)
-           } catch (error) {}
-         })
-       }
-       syncSection()
-        // 
-        
-      try {
-        var builtinPromise = refreshBuiltins()
-        if (builtinPromise && typeof builtinPromise.catch === 'function') builtinPromise.catch(function () {})
-      } catch (error) {}
-      
+      var stopAgentCreated = null
+      var stopAgentDisposed = null
+      var stopPresetSelected = null
+      var stopSettings = null
+      if (ctx.agents && ctx.agentPresets) {
+        stopAgentCreated = ctx.on('agent/created', async function (payload) {
+          var agent = payload && payload.agent
+          if (!agent) return
+          var id = presetForAgent(agent)
+          // 新建 agent 可能早于后台 roster 刷新完成。仅有自定义项时才等该预设。
+          if (!builtinCache[id] && currentSpec(id)) {
+            try { await refreshBuiltin({ id: id }) } catch (error) {}
+          }
+          syncAgentSection(agent)
+        })
+        stopAgentDisposed = ctx.on('agent/disposed', function (payload) {
+          if (payload && payload.agent) unregisterAgent(payload.agent)
+        })
+        stopPresetSelected = ctx.on('agent-preset/selected', function (sessionId) {
+          try {
+            var agent = ctx.agents.get(sessionId)
+            if (!agent) return
+            syncAgentSection(agent)
+            var id = presetForAgent(agent)
+            if (!builtinCache[id]) stampWrite(refreshBuiltin({ id: id }))
+          } catch (error) {}
+        })
+      }
+      try { stopSettings = ctx.on('settings/document-updated', settingsChanged) } catch (error) {}
+      syncAgentSections()
+      stampWrite(refreshBuiltins())
+
+
       return function () {
+        promptsDisposed = true
+        try { if (typeof stopSettings === 'function') stopSettings() } catch (error) {}
         try { if (typeof stopAgentCreated === 'function') stopAgentCreated() } catch (error) {}
         try { if (typeof stopAgentDisposed === 'function') stopAgentDisposed() } catch (error) {}
         try { if (typeof stopPresetSelected === 'function') stopPresetSelected() } catch (error) {}
@@ -1749,7 +1720,7 @@ export function apply(ctx, config) {
   /** 读本行设置里的 contextEmbedding（手动校验，fail-open 到 keep）。 */
   function ceRead() {
     var value = findValue()
-    var ce = value && value.contextEmbedding && typeof value.contextEmbedding === 'object' ? value.contextEmbedding : {}
+    var ce = value && value.enabled !== false && value.contextEmbedding && typeof value.contextEmbedding === 'object' ? value.contextEmbedding : {}
     var rc = ce.runtimeContext && typeof ce.runtimeContext === 'object' ? ce.runtimeContext : {}
     var secs = rc.sections && typeof rc.sections === 'object' ? rc.sections : {}
     var out = {
@@ -1810,10 +1781,9 @@ export function apply(ctx, config) {
     var vars = {}
     try {
       var agent = context && context.agent
-      if (agent && agent.options && typeof agent.options === 'object') {
-        if (agent.options.model !== undefined && agent.options.model !== null && String(agent.options.model) !== '') vars.model = String(agent.options.model)
-        if (agent.options.provider !== undefined && agent.options.provider !== null && String(agent.options.provider) !== '') vars.provider = String(agent.options.provider)
-      }
+      var selection = context?.modelSelection || agent?.model?.current?.() || agent?.options
+      if (selection?.model) vars.model = String(selection.model)
+      if (selection?.provider) vars.provider = String(selection.provider)
       if (!vars.model || !vars.provider) {
         var fallbackRoute = ctxDefaultRoute()
         if (fallbackRoute) {
@@ -1824,7 +1794,10 @@ export function apply(ctx, config) {
       if (agent && agent.session) {
         var cwd = null
         try {
-          if (ctx.sessionProjections && typeof ctx.sessionProjections.stateOf === 'function') {
+          var directory = ctx.get?.('workingDirectory')
+          if (directory?.get) cwd = directory.get(agent.session)
+          if (ctx.get?.('execHostPolicy')?.canSwitchHosts?.(agent.session) === false) cwd = directory?.host?.(agent.session)?.cwd ?? cwd
+          if (!cwd && ctx.sessionProjections && typeof ctx.sessionProjections.stateOf === 'function') {
             cwd = ctx.sessionProjections.stateOf(agent.session, 'workingDirectory')
           }
         } catch (error) {}
@@ -1897,8 +1870,7 @@ export function apply(ctx, config) {
   }
 
   /** 该 agent 的 shadow 注册状态键（内容相同 → 不重注册）。 */
-  function ctxAgentShadowState(agentId) {
-    var c = ceRead()
+  function ctxAgentShadowState(c) {
     if (c.runtimeEnabled === false) {
       // 总关闭：suppress 处理所有 optional；只有 required 的
       // working-directory:current 需要显式置空（required 不能删，registry
@@ -1928,17 +1900,17 @@ export function apply(ctx, config) {
   }
 
   /** 按当前配置对齐一个 agent 的 shadow 注册（幂等、零副作用于 keep）。 */
-  function ctxSyncAgentShadows(agent) {
+  function ctxSyncAgentShadows(agent, embedding) {
     try {
       if (!agent || !agent.id || !agent.ctx || !agent.ctx.systemPrompt || typeof agent.ctx.systemPrompt.context !== 'function') return
-      var state = ctxAgentShadowState(agent.id)
+      var c = embedding || ceRead()
+      var state = ctxAgentShadowState(c)
       var old = ctxShadowsByAgent.get(agent.id)
       if (old && old.key === state) return
       if (old) {
         ctxDisposeShadows(old)
         ctxShadowsByAgent.delete(agent.id)
       }
-      var c = ceRead()
       var disposers = []
       for (var i = 0; i < CTX_SECTION_DEFS.length; i++) {
         var def = CTX_SECTION_DEFS[i]
@@ -1975,15 +1947,14 @@ export function apply(ctx, config) {
 
   /** 宿主层注册状态：suppress 开关 + pre-step 监听器开关（模板内容不参与
    *  —— 监听器/handler 每次事件实时读配置，内容变更零重注册）。 */
-  function ctxHostRegistrationState() {
-    var c = ceRead()
+  function ctxHostRegistrationState(c) {
     var suppress = c.runtimeEnabled === false ? '1' : '0'
     var prestep = c.catalogMode === 'keep' && c.timeMode === 'keep' && c.modelSelectionMode === 'keep' && c.checkpointMode === 'keep' && c.agentInstructionsMode === 'keep' ? 'none' : 'on'
     return suppress + '::' + prestep
   }
 
-  function ctxSyncHost() {
-    var want = ctxHostRegistrationState()
+  function ctxSyncHost(embedding) {
+    var want = ctxHostRegistrationState(embedding || ceRead())
     if (want === ctxHostState) return
     ctxHostState = want
     try {
@@ -2023,12 +1994,15 @@ export function apply(ctx, config) {
       var name = typeof e.name === 'string' ? e.name : ''
       if (!name) continue
       var desc = typeof e.description === 'string' ? e.description : ''
-      lines.push('- `' + name + '`: ' + desc)
+      lines.push('- `' + name + '`: ' + desc.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'))
     }
     return lines.join('\n')
   }
 
   function ctxCatalogNote(source) {
+    if (source?.incomplete) return source.update
+      ? 'Skill discovery is incomplete. This catalog of currently available skills replaces every earlier available-skills list in this session:'
+      : 'Skill discovery is incomplete. Only confirmed skills are listed:'
     return source && source.update === true
       ? 'The available skill catalog changed. This complete catalog replaces every earlier available-skills list in this session:'
       : 'A skill is a reusable set of task-specific instructions. The following skills are available in this session:'
@@ -2102,34 +2076,30 @@ export function apply(ctx, config) {
             if (!(m && m.source && m.source.kind === 'model-selection')) return m
             var original = m.content && m.content[0] && typeof m.content[0].text === 'string' ? m.content[0].text : ''
             var tpl = typeof c.modelSelectionTemplate === 'string' && c.modelSelectionTemplate.trim() !== '' ? c.modelSelectionTemplate : CTX_DEFAULT_TEMPLATES['model-selection']
+            var selection = payload?.modelSelection || payload?.agent?.model?.current?.() || payload?.agent?.options
             var text = ctxInterpolate(tpl, {
               text: original,
               kind: 'model-selection',
-              model: String((payload && payload.agent && payload.agent.options && payload.agent.options.model) || ''),
-              provider: String((payload && payload.agent && payload.agent.options && payload.agent.options.provider) || ''),
+              model: String(selection?.model || ''),
+              provider: String(selection?.provider || ''),
             })
             if (text === original) return m
             changed = true
             return Object.assign({}, m, { content: [{ type: 'text', text: text }] })
           })
         }
-        // 1.4.18：压缩检查点的前缀句。核心 frameSummary() 的第一条 text 块是
-        // `CHECKPOINT_PREAMBLE + "\n\n<compacted-summary>"`；只换标签之前那段，
-        // 标签与其后的摘要正文逐字保留。找不到标签就整条不动（未知形态不猜）。
-        if (c.checkpointMode === 'custom' && typeof c.checkpointTemplate === 'string' && c.checkpointTemplate.trim() !== '') {
+        // Legacy adapters may still propose a framed checkpoint here. Only a
+        // standalone preamble block is replaceable. Never truncate quotes, an
+        // inline summary, or a checkpoint already prefixed in the stream.
+        if (c.checkpointMode === 'custom' && c.checkpointTemplate.trim()) {
           out = out.map(function (m) {
-            if (!(m && m.source && m.source.kind === 'compact-checkpoint')) return m
-            var blocks = Array.isArray(m.content) ? m.content : []
-            if (blocks.length === 0 || !blocks[0] || blocks[0].type !== 'text') return m
-            var head = typeof blocks[0].text === 'string' ? blocks[0].text : ''
-            var at = head.lastIndexOf('<compacted-summary>')
-            if (at < 0) return m
-            var text = ctxInterpolate(c.checkpointTemplate, {}) + '\n\n' + head.slice(at)
-            if (text === head) return m
+            if (m?.source?.kind !== 'compact-checkpoint' || !Array.isArray(m.content)) return m
+            var head = m.content[0]
+            if (head?.type !== 'text' || !/^This is an automatically generated checkpoint[^\r\n]*\n\n<compacted-summary>$/.test(head.text)) return m
+            var prefix = c.checkpointTemplate.trim()
+            if (m.content[1]?.text?.startsWith(prefix + '\n\n')) return m
             changed = true
-            var nextBlocks = blocks.slice()
-            nextBlocks[0] = Object.assign({}, blocks[0], { text: text })
-            return Object.assign({}, m, { content: nextBlocks })
+            return { ...m, content: [{ ...head, text: prefix + '\n\n<compacted-summary>' }, ...m.content.slice(1)] }
           })
         }
         // 1.4.22：指令文件（dsh-agent-instructions 注入的 user 消息）。
@@ -2215,7 +2185,7 @@ export function apply(ctx, config) {
   // Keep only the final compaction directive, never the replayed conversation.
   // The compaction input may contain private history, so the context UI records
   // only this directive and non-content metadata.
-  function ctxCaptureCompaction(options) {
+  function ctxCaptureCompaction(options, replaced) {
     try {
       var purpose = options && options.purpose
       if (purpose !== 'compaction' && purpose !== 'compaction-chunk') return
@@ -2225,8 +2195,7 @@ export function apply(ctx, config) {
       if (!tail || tail.role !== 'user') return
       var instruction = ctxCompactionText(tail)
       if (!instruction) return
-      var normalized = instruction.toLowerCase()
-      if (normalized.indexOf('compaction engine') < 0 && normalized.indexOf('fold the following earlier messages') < 0) return
+      if (!replaced && !isSummaryInstruction(instruction)) return
       var clipped = instruction.length > 4000 ? instruction.slice(0, 4000) + '…' : instruction
       ctxCompactionPreview = {
         sessionId: typeof options.sessionId === 'string' ? options.sessionId : '',
@@ -2265,8 +2234,7 @@ export function apply(ctx, config) {
       if (!tail || tail.role !== 'user') return
       var original = ctxCompactionText(tail)
       if (!original) return
-      var normalized = original.toLowerCase()
-      if (normalized.indexOf('compaction engine') < 0 && normalized.indexOf('fold the following earlier messages') < 0) return
+      if (!isSummaryInstruction(original)) return
       var nextText = ctxInterpolate(tpl, {
         model: typeof options.model === 'string' ? options.model : '',
         provider: typeof options.provider === 'string' ? options.provider : '',
@@ -2290,20 +2258,9 @@ export function apply(ctx, config) {
         }
       }
       if (!replaced) return
-      if (Object.isFrozen(tail)) {
-        var messageCopy = {}
-        for (var field in tail) if (Object.prototype.hasOwnProperty.call(tail, field)) messageCopy[field] = tail[field]
-        messageCopy.content = nextBlocks
-        if (Object.isFrozen(messages)) {
-          var list = messages.slice()
-          list[list.length - 1] = messageCopy
-          options.messages = list
-        } else {
-          messages[messages.length - 1] = messageCopy
-        }
-        return
-      }
-      tail.content = nextBlocks
+      // Never edit a shared message or the caller's array, even on older hosts.
+      options.messages = messages.slice(0, -1).concat([{ ...tail, content: nextBlocks }])
+      return true
     } catch (error) {}
   }
 
@@ -2536,10 +2493,21 @@ export function apply(ctx, config) {
   ctx.effect(
     function () {
       var stop = ctx.on('llm/stream', function (options, next) {
-        // 改写必须在 next() 之前：下游拿到 options 就直接发请求了。
-        try { ctxApplyCompaction(options) } catch (error) {}
+        var prefix = ''
+        try {
+          // Only final DSH summary requests, never chunk calls or the loop's frozen request.
+          if (options?.purpose === 'compaction' && Array.isArray(options.messages)) {
+            var tail = options.messages.at(-1)
+            if (tail?.role === 'user' && isSummaryInstruction(ctxCompactionText(tail))) {
+              var c = ceRead()
+              if (c.checkpointMode === 'custom') prefix = ctxInterpolate(c.checkpointTemplate, {}).trim()
+            }
+          }
+          var replaced = ctxApplyCompaction(options)
+        } catch (error) {}
+        ctxCaptureCompaction(options, replaced)
         var stream = next()
-        try { ctxCaptureCompaction(options) } catch (error) {}
+        if (prefix && stream && typeof stream[Symbol.asyncIterator] === 'function') return prefixSummary(stream, prefix)
         return stream
       })
       return function () {

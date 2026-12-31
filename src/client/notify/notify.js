@@ -247,7 +247,7 @@
           setNotifyStats({ sessions: 0 })
           return
         }
-        if (typeof session.projections !== 'function' || typeof session.page !== 'function') return
+        if (typeof session.projections !== 'function') return
         // A different viewed session: re-baseline so historical events don't fire.
         if (currentSession !== sessionId) {
           currentSession = sessionId
@@ -255,15 +255,8 @@
         }
         inFlight = true
         var address = { kind: 'session', sessionId: sessionId }
-        Promise.resolve(session.projections({ sessionId: sessionId }))
-          .then(function (projection) {
-            var asOf =
-              projection &&
-              projection.ok === true &&
-              projection.value &&
-              typeof projection.value.asOfSeq === 'number'
-                ? projection.value.asOfSeq
-                : 0
+        readSessionCut(session, sessionId)
+          .then(function (asOf) {
             setNotifyStats({ sessions: 1 })
             if (lastSeq === null) {
               lastSeq = asOf
@@ -271,16 +264,13 @@
             }
             if (asOf <= lastSeq) return null
             var prevSeq = lastSeq
-            return Promise.resolve(session.page({ address: address, throughSeq: asOf, maxMessages: NOTIFY_PAGE_MAX })).then(
-              function (response) {
+            return readSessionPage(session, { address: address, throughSeq: asOf, maxMessages: NOTIFY_PAGE_MAX }).then(
+              function (page) {
                 lastSeq = asOf
-                if (!response || response.ok !== true || !response.value || !response.value.records) return
-                var records = response.value.records
+                var records = page.records
                 for (var i = 0; i < records.length; i++) {
                   var ev = records[i] && records[i].event
-                  if (!ev) continue
-                  var seq = typeof ev.seq === 'number' ? ev.seq : 0
-                  if (seq > 0 && seq <= prevSeq) continue
+                  if (!ev || typeof ev.seq !== 'number' || ev.seq <= prevSeq) continue
                   handleEvent(ev)
                 }
               },

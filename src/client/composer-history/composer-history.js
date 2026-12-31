@@ -8,14 +8,14 @@
     //
     // 数据来自 `remote.session`（会话远端）：
     //   projections({sessionId}) -> { asOfSeq }
-    //   page({address:{kind:'session',sessionId}, throughSeq, beforeSeq?, maxMessages})
+    //   events({address:{kind:'session',sessionId}, throughSeq, beforeSeq?, maxMessages})
     //     -> { records: [{ event: { seq, data } }], hasMore }
     // page 返回 from cut to throughSeq 的连续事件段（seq 升序），maxMessages 只
     // 数 user/assistant 消息；hasMore 表示 cut 之前还有更早事件。
     // 全史翻查（深页）：翻到最旧一条且 hasMore 时，用 throughSeq=原始 asOf
     // （稳定锚点）+ beforeSeq=已取到的最小 seq 按需拉下一页，抽出的用户消息
     // 追加到列表尾部（list 恒 newest-first）；缓存上限 HISTORY_RECALL_MAX 条
-    // 用户消息，不做批量预取。用户消息 = event.data.source === 'user' 且
+    // 用户消息，不做批量预取。用户消息 = event.data.source.kind === 'user' 且
     // content 有文本。
     //
     // 输入框是自带的 Lexical contenteditable：写值走 select-all +
@@ -25,6 +25,27 @@
 
     function setHistoryStats(patch) {
       historyStatsStore.set(Object.assign({}, historyStatsStore.get(), patch))
+    }
+
+    // Also used by notify and the thinking timer. An absent/migrating
+    // projection has no stable cut; treating it as 0 would replay old events.
+    async function readSessionCut(session, sessionId) {
+      var result = await session.projections({ sessionId: sessionId })
+      if (!result || result.ok !== true || !result.value || typeof result.value.asOfSeq !== 'number') {
+        throw (result && result.error) || new Error('history anchor unavailable')
+      }
+      return result.value.asOfSeq
+    }
+
+    // 0.2.1 requires page + throughSeq; 0.2.2 introduced events and 0.4
+    // removed page. The extra events.cursor is the inclusive upper cut, NOT
+    // the backward paging cursor. Both methods return the same records.
+    async function readSessionPage(session, request) {
+      var result = typeof session.events === 'function' ? await session.events(request) : await session.page(request)
+      if (!result || result.ok !== true || !result.value || !Array.isArray(result.value.records)) {
+        throw (result && result.error) || new Error('history page unavailable')
+      }
+      return result.value
     }
 
     /** A user message's `data.content` may be a string, a parts array, or `{text}`. */
@@ -255,42 +276,20 @@
         } catch (error) {}
       }
 
-      function fetchHistory(sessionId, remoteSession) {
-        var address = { kind: 'session', sessionId: sessionId }
-        function pageWith(throughSeq) {
-          var request = { address: address, throughSeq: throughSeq, maxMessages: HISTORY_PAGE_MAX }
-          return Promise.resolve(remoteSession.page(request)).then(function (response) {
-            // A failed read must throw: a null page used to be cached as an
-            // empty history for the whole mount, so one transient error hid
-            // every message until the composer remounted.
-            if (!response || response.ok !== true || !response.value || !response.value.records) throw new Error('history page unavailable')
-            var value = response.value
-            return {
-              list: extractUserMessages(value.records),
-              cursor: minSeqOf(value.records),
-              hasMore: value.hasMore === true,
-            }
-          })
-        }
-        function settle(page, asOf) {
-          return {
-            list: page ? page.list : [],
-            cursor: page && page.cursor !== null ? page.cursor : asOf,
-            hasMore: page ? page.hasMore : false,
-            asOf: asOf,
-          }
-        }
-        return Promise.resolve(remoteSession.projections({ sessionId: sessionId })).then(function (projection) {
-          // No asOf means no stable anchor. Throw instead of reading from seq 0,
-          // which would cache an empty history.
-          if (!projection || projection.ok !== true || !projection.value || typeof projection.value.asOfSeq !== 'number') {
-            throw new Error('history anchor unavailable')
-          }
-          var asOf = projection.value.asOfSeq
-          return pageWith(asOf).then(function (page) {
-            return settle(page, asOf)
-          })
+      async function fetchHistory(sessionId, remoteSession) {
+        var asOf = await readSessionCut(remoteSession, sessionId)
+        var page = await readSessionPage(remoteSession, {
+          address: { kind: 'session', sessionId: sessionId },
+          throughSeq: asOf,
+          maxMessages: HISTORY_PAGE_MAX,
         })
+        var cursor = minSeqOf(page.records)
+        return {
+          list: extractUserMessages(page.records),
+          cursor: cursor === null ? asOf : cursor,
+          hasMore: page.hasMore === true,
+          asOf: asOf,
+        }
       }
 
       /**
@@ -304,10 +303,8 @@
         var h = cache[sessionId]
         if (!h) return Promise.resolve(0)
         if (h.refreshing) return h.refreshing
-        h.refreshing = Promise.resolve(remoteSession.projections({ sessionId: sessionId }))
-          .then(function (projection) {
-            if (!projection || projection.ok !== true || !projection.value || typeof projection.value.asOfSeq !== 'number') return 0
-            var newAsOf = projection.value.asOfSeq
+        h.refreshing = readSessionCut(remoteSession, sessionId)
+          .then(function (newAsOf) {
             if (newAsOf <= h.asOf) return 0
             var anchor = h.asOf
             var fresh = []
@@ -315,9 +312,8 @@
             var pages = 0
             function next() {
               pages += 1
-              return Promise.resolve(remoteSession.page({ address: { kind: 'session', sessionId: sessionId }, throughSeq: throughSeq, maxMessages: HISTORY_PAGE_MAX })).then(function (response) {
-                if (!response || response.ok !== true || !response.value || !response.value.records) throw new Error('history tail unavailable')
-                var value = response.value
+              var request = { address: { kind: 'session', sessionId: sessionId }, throughSeq: throughSeq, maxMessages: HISTORY_PAGE_MAX }
+              return readSessionPage(remoteSession, request).then(function (value) {
                 var newer = []
                 for (var i = 0; i < value.records.length; i++) {
                   var ev = value.records[i] && value.records[i].event
@@ -415,11 +411,9 @@
           beforeSeq: h.cursor,
           maxMessages: HISTORY_PAGE_MAX,
         }
-        h.deep = Promise.resolve(remoteSession.page(request)).then(
-          function (response) {
+        h.deep = readSessionPage(remoteSession, request).then(
+          function (value) {
             h.deep = null
-            if (!response || response.ok !== true || !response.value || !response.value.records) return 0
-            var value = response.value
             var added = extractUserMessages(value.records)
             // Advance the cursor over the WHOLE fetched range (every event,
             // not just user messages) so a page full of tool traffic still

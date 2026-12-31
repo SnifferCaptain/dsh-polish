@@ -40,7 +40,7 @@ const RAW_LOG_RE = /\(raw log: (.+?)\)\s*$/
 
 /** True only for the exact corruption this component knows how to fix. */
 function isPtcDup(error) {
-  if (error == null) return false
+  if (error?.name !== 'SessionPersistenceCorruptionError') return false
   const text = String(error.cause ?? error)
   const message = String(error.message ?? error)
   return text.includes(CORRUPTION_MARKER) || message.includes(CORRUPTION_MARKER)
@@ -96,16 +96,18 @@ export const Config = {
 
 export function apply(ctx, config = DEFAULTS) {
   const target = ctx.sessionPersistence
-  const original = target.open.bind(target)
+  const original = target.open
+  const previous = Object.getOwnPropertyDescriptor(target, 'open')
   const logger = ctx.logger
+  let stopped = false
 
-  target.open = async function open(id, access, options) {
+  const open = async function (id, access, options) {
     try {
-      return await original(id, access, options)
+      return await original.call(this, id, access, options)
     } catch (error) {
-      if (!isPtcDup(error)) throw error
+      if (stopped || options?.signal?.aborted || !isPtcDup(error)) throw error
       const logPath = rawLogPath(error)
-      if (logPath === undefined) throw error
+      if (!logPath || !path.isAbsolute(logPath) || path.basename(logPath) !== 'session.v4.jsonl.zstd') throw error
       logger.warn(`[ptc-log-repair] session "${id}": repairing repeated PTC subCallId in ${logPath}`)
       const report = repairFile(logPath)
       if (!report.changed) {
@@ -113,16 +115,21 @@ export function apply(ctx, config = DEFAULTS) {
         throw error
       }
       logger.info(`[ptc-log-repair] session "${id}": renamed ${report.renamed.map(([a, b]) => `${a}→${b}`).join(', ')}; backup at ${report.backup}`)
-      return await original(id, access, options)
+      return await original.call(this, id, access, options)
     }
   }
+  target.open = open
   ctx.effect(() => () => {
-    target.open = original
+    stopped = true
+    if (Object.getOwnPropertyDescriptor(target, 'open')?.value !== open) return
+    if (previous) Object.defineProperty(target, 'open', previous)
+    else delete target.open
   }, 'ptc-log-repair: restore sessionPersistence.open')
 
   // 备份保留策略：启动 5 秒后清一次过期的 .corrupt-* 备份（与 fullScanOnStart 无关，
   // 只做目录名检查，不读文件内容）。
-  const sweepRoot = config?.root ?? path.join(process.env.USERPROFILE ?? process.env.HOME ?? '', '.dsh', 'sessions')
+  const home = process.env.DSH_HOME?.trim() || path.join(process.env.USERPROFILE ?? process.env.HOME ?? '', '.dsh')
+  const sweepRoot = config?.root ?? path.join(home, 'sessions')
   const sweepTimer = setTimeout(() => {
     try {
       sweepBackups(sweepRoot)
@@ -133,7 +140,7 @@ export function apply(ctx, config = DEFAULTS) {
   ctx.effect(() => () => clearTimeout(sweepTimer), 'ptc-log-repair: cancel backup sweep')
 
   if (config?.fullScanOnStart) {
-    const root = config.root ?? path.join(process.env.USERPROFILE ?? process.env.HOME ?? '', '.dsh', 'sessions')
+    const root = sweepRoot
     const maxAgeMs = (config.maxAgeDays ?? 30) > 0 ? (config.maxAgeDays ?? 30) * 24 * 3600 * 1000 : Infinity
     const concurrency = Math.max(1, Math.min(8, config.scanConcurrency ?? 4))
     // 卸载时置位：扫描每处理一个文件检查一次，避免卸载后仍在跑。

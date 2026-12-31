@@ -241,7 +241,7 @@
         var [saveNote, setSaveNote] = React.useState('')
 
         // ---- 0.4.79：模型目录（下拉数据源）——与输入框的模型选择器同一远程契约
-        // （remote.session.modelCatalog()）：groups[].id = provider，
+        // （readModelCatalog）：groups[].id = provider，
         // groups[].models[].id = model，models[].reasoning = { defaultEffort,
         // efforts: [{id, name}] }。只列出本部署真实注册/可路由的模型，
         // 从根上杜绝手输不存在 provider（「no adapter registered」）。
@@ -250,22 +250,12 @@
         var [catalogLoading, setCatalogLoading] = React.useState(true)
         React.useEffect(
           function () {
-            if (!ctx || !ctx.remote || !ctx.remote.session || typeof ctx.remote.session.modelCatalog !== 'function') {
-              setCatalogLoading(false)
-              setCatalogError(t('slim.catalogUnavailable'))
-              return undefined
-            }
             var stopped = false
-            ctx.remote.session.modelCatalog().then(
-              function (response) {
+            readModelCatalog(ctx && ctx.remote).then(
+              function (value) {
                 if (stopped) return
-                var value = response && response.value ? response.value : response
-                if (value && Array.isArray(value.groups)) {
-                  setCatalog(value)
-                  setCatalogError('')
-                } else {
-                  setCatalogError(t('slim.catalogBadShape'))
-                }
+                setCatalog(value)
+                setCatalogError('')
                 setCatalogLoading(false)
               },
               function (err) {

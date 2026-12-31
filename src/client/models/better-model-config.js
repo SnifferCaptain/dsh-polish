@@ -95,7 +95,7 @@
     var BMC_DEFAULTS = { enabled: true }
     /** Build marker in the plugin row summary — a glance tells which bundle the
      *  page actually runs (a stale bundle looks like a bug). */
-    var BMC_BUILD = '1.5.0'
+    var BMC_BUILD = '1.6.0'
 
     // ---------------------------------------------------- pure helpers
 

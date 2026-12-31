@@ -4,14 +4,11 @@ import z from '@deepseek-ai/schemastery'
  * 切换会话模式（组件 F）：在会话「...」菜单里加一组「切换模式」项，
  * 把一个会话切到任意 agent 预设（内建 + 用户自定义）。
  *
- * 为什么 DSH 自带切不了：内建的 `select` 方法对「已开聊的会话」硬拦截
- *   （throw "This session has already started"）——它只给空白会话开放，
- * 所以 UI 一直切不了已进行的会话。底层真正做切换的是
- *   `agentPresets.recompose(agent.ctx, preset)`：mount → bind → rebind 作用域
- * 父 + collect 旧 generation（**干净替换**成那组工具，旧的被清掉），且**没有
- * blank 检查**（它的文档明说「caller 自己负责 blank 检查」）。这里直接调它，
- * 就能给正在进行的会话换预设 = 换成那组工具（会破该会话的 prompt 缓存，正是
- * 「总比换不了模式、调不到工具强」的预期取舍）。
+ * 内建 `select` 会锁定已开始的会话（新版按已记录预设判断）。这里允许有历史的
+ * 空闲会话通过 `agentPresets.recompose(agent.ctx, preset)` 更换预设，不改写历史。
+ * `recompose` 会重新绑定工具作用域；新版 Agent 在每步开始时固定工具定义，
+ * 中途换绑会让尚未执行的调用变成 UNKNOWN_TOOL。只在 Agent 空闲维护期内切换，
+ * 直到新预设写入会话日志才允许下一轮启动。
  *
  * —— host <-> client 通道（volatile 设置，和 timer 的时钟图标同范式）——
  *   client 在「...」菜单列出所有预设（remote.agentPresets.list()）；用户点某个
@@ -24,7 +21,7 @@ import z from '@deepseek-ai/schemastery'
  *
  * —— 与 timer 的极简排除联动 ——
  *   `recompose` 只 emit `tools/change`、**不** append `agent-preset/selected`
- * （只有 `select` 会 append），所以单纯 recompose 不会触发 timer（0.4.20）里
+ * （`select` 会自行 append），所以单纯 recompose 不会触发 timer（0.4.20）里
  * 监听 `agent-preset/selected` 的按 agent 重算。这里在 recompose 成功后**手动
  * append `agent-preset/selected`**：既把这次切换如实记进会话日志，又让 timer 的
  * 既有监听器重算 → 一个被切到 minimal 的会话会随之摘掉 timer 工具（保持
@@ -134,34 +131,47 @@ export function apply(ctx, config) {
     writeResult({ nonce: request.nonce, ok: false, error: msg, sessionId: request.sessionId, currentPreset: '' })
   }
 
-  function finishSuccess(request, agent) {
-    try {
-      // 记录这次切换 + 触发 timer 的按 agent 重算（见文件头「与 timer 联动」）。
-      if (agent && agent.session && typeof agent.session.append === 'function') {
-        agent.session.append('agent-preset/selected', { agentPreset: request.preset })
-      }
-      busy = false
-      console.warn('[dshp mode-switch] 会话 ' + request.sessionId + ' 已切换到预设 ' + request.preset)
-      writeResult({ nonce: request.nonce, ok: true, error: '', sessionId: request.sessionId, currentPreset: request.preset })
-    } catch (error) {
-      finishFailure(request, error, '切换完成但写入会话记录失败')
-    }
-  }
-
   function recompose(request, agent) {
-    if (!agent || !agent.ctx) {
-      finishFailure(request, null, '找不到该会话（可能已关闭）')
+    if (!agent || !agent.ctx || typeof agent.session?.append !== 'function') {
+      finishFailure(request, null, '找不到可写的会话（可能已关闭）')
       return
     }
-    try {
-      var result = ctx.agentPresets.recompose(agent.ctx, request.preset)
-      settle(
-        result,
-        function () { finishSuccess(request, agent) },
-        function (error) { finishFailure(request, error, '预设切换失败') },
-      )
-    } catch (error) {
+    if (agent.status === 'running') {
+      finishFailure(request, null, '会话正在运行，请等待本轮结束后再切换模式')
+      return
+    }
+
+    function commit(preset) {
+      // 与内建选择一致，记录实际绑定的 id，并触发 timer 的按会话重算。
+      var id = preset?.id ?? request.preset
+      agent.session.append('agent-preset/selected', { agentPreset: id })
+      return id
+    }
+    function success(id) {
+      busy = false
+      console.warn('[dshp mode-switch] 会话 ' + request.sessionId + ' 已切换到预设 ' + id)
+      writeResult({ nonce: request.nonce, ok: true, error: '', sessionId: request.sessionId, currentPreset: id })
+    }
+    function failure(error) {
       finishFailure(request, error, '预设切换失败')
+    }
+
+    try {
+      // status 在其他维护任务期间也会是 idle；仅检查它还会漏掉异步换绑期间的新输入。
+      // runMaintenance 同步抢占空闲期，若已有任务则拒绝，不能回退到直接换绑。
+      if (typeof agent.runMaintenance === 'function') {
+        var result = agent.runMaintenance(async function () {
+          return commit(await ctx.agentPresets.recompose(agent.ctx, request.preset))
+        })
+        settle(result, success, failure)
+      } else {
+        // 兼容不提供维护接口的旧 Agent，保留其同步 thenable 语义。
+        settle(ctx.agentPresets.recompose(agent.ctx, request.preset), function (preset) {
+          success(commit(preset))
+        }, failure)
+      }
+    } catch (error) {
+      failure(error)
     }
   }
 
@@ -223,6 +233,8 @@ export function apply(ctx, config) {
     var request = value && value.request ? value.request : null
     if (!request || typeof request.nonce !== 'number' || request.nonce <= lastHandledNonce) return
     lastHandledNonce = request.nonce
+    // volatile 表示热更新，设置仍可跨重载保留；不要在重载后重放已拒绝的运行中请求。
+    if (value.result?.nonce === request.nonce && value.result.sessionId === request.sessionId) return
     if (request.action === 'current') {
       resolveCurrentPreset(request)
       return

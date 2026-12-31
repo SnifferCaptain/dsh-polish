@@ -154,7 +154,7 @@ const ROW_ID = 'dsh-polish:keep-effort'
 const MAX_SESSIONS = 100
 const FLUSH_INTERVAL_MS = 5000
 // 进诊断快照（只变一次）：patch 文件里的块属于哪一版代码，一眼可辨。
-const VERSION = '1.5.0'
+const VERSION = '1.6.0'
 
 // 0.4.54 装载标记：每次模块装载一行（含 HMR 重载）。日志里有这行而
 // patch 文件无 config 块 → 模块已装载、apply 未执行（行 fiber 激活问题）；
@@ -407,6 +407,48 @@ export function apply(ctx, config) {
     })
   }
 
+  // DSH 0.2.2+ 在 pre-step 之前固定选择，agent/request 改 effort 会中止请求。
+  // 只在 idle 阶段通过公开 model.select 写入下一次选择；异步能力查询期间
+  // 如果开始运行、卸载、切换选择或同名 Agent 重建，绝不能覆盖新的意图。
+  if (typeof ctx.get === 'function') {
+    var revision = new WeakMap()
+    var disposed = false
+    ctx.effect(() => () => { disposed = true }, 'keep-effort: cancel pending selections')
+    async function restoreIdle(agent) {
+      if (!agent || !agent.model || typeof agent.model.select !== 'function') return
+      var token = {}
+      revision.set(agent, token)
+      if (disposed || agent.status !== 'idle') return
+      var current = agent.model.current()
+      if (!current) return
+      var { provider, model, reasoningEffort } = current
+      var remembered = records.get(agent.session.id)?.get(provider + '/' + model)
+      if (!remembered || remembered === reasoningEffort) return
+      var prev = agent.session.requestHeader()?.config
+      if (prev && prev.provider === provider && prev.model === model) return
+      var llm = ctx.get('llm')
+      if (!llm) return
+      var defaultEffort = reasoningEffort !== undefined && carryOnDefault ? await effectiveDefaultOf(llm, provider, model) : undefined
+      var carry = decideCarry(prev, provider, model, reasoningEffort, remembered, carryOnDefault, defaultEffort)
+      if (carry === null || !(await supportsEffort(llm, provider, model, carry))) return
+      if (disposed || agent.status !== 'idle' || revision.get(agent) !== token || ctx.get('agents')?.get(agent.id) !== agent) return
+      var latest = agent.model.current()
+      if (latest && latest.provider === provider && latest.model === model && latest.reasoningEffort === reasoningEffort) {
+        agent.model.select({ provider, model, reasoningEffort: carry })
+      }
+    }
+    function syncIdle(agent) {
+      restoreIdle(agent).catch(function (error) { noteDiag({ lastError: String(error) }) })
+    }
+    ctx.on('agent/created', ({ agent }) => { syncIdle(agent) })
+    ctx.on('agent/status', ({ agent }) => { syncIdle(agent) })
+    ctx.on('session/event', (session, event) => {
+      if (event.type !== 'model/selection') return
+      var agent = ctx.get('agents')?.get(session.id)
+      if (agent && agent.session === session) syncIdle(agent)
+    })
+  }
+
   // 组件核心：agent 作用域瀑布（append，在核心自己的 model-selection 监听
   // 之后跑——那一个在 agent 创建时注册）。payload 必带 agent（dsh-scope
   // invariant 保证）；agent.session.requestHeader() 取最近持久化请求头。
@@ -476,6 +518,9 @@ export function apply(ctx, config) {
       var decision = 'none'
       if (!atTurnStart) {
         decision = 'mid-turn-skip'
+      } else if (typeof agent.model?.current === 'function') {
+        // 新版在进入该瀑布前已锁定路线，只记忆，不回写本步配置。
+        decision = 'step-selection-fixed'
       } else if (!sameRoute) {
         if (remembered !== undefined) {
           // 只有「当前值有、且与记忆不同」时才需要查新模型自己的默认值；

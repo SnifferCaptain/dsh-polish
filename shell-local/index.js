@@ -110,7 +110,8 @@ export function apply(ctx, config) {
       function () {
         return function () {
           try {
-            if (interval) interval.dispose()
+            if (typeof interval === 'function') interval()
+            else if (interval) interval.dispose()
           } catch (error) {}
           try {
             deactivate()

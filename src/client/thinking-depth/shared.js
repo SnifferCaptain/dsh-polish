@@ -219,10 +219,28 @@
       return null
     }
 
+    // Shared with session-slim. The catalog moved to models in 0.3;
+    // selection is still a per-session command. Never retry a business failure.
+    async function readModelCatalog(remote) {
+      var response
+      if (remote && remote.models && typeof remote.models.catalog === 'function') {
+        response = await remote.models.catalog()
+      } else if (remote && remote.session && typeof remote.session.modelCatalog === 'function') {
+        response = await remote.session.modelCatalog()
+      } else {
+        throw new Error(t('slim.catalogUnavailable'))
+      }
+      if (response && response.ok === false) throw response.error || new Error(t('slim.catalogBadShape'))
+      // Preserve the settings page's support for a directly supplied catalog.
+      var catalog = response && response.ok === true ? response.value : response
+      if (!catalog || !Array.isArray(catalog.groups)) throw new Error(t('slim.catalogBadShape'))
+      return catalog
+    }
+
     /**
-     * Session model/effort bridge over the two documented session remotes:
+     * Session model/effort bridge over the two documented remotes:
      *
-     *   ctx.remote.session.modelCatalog()
+     *   ctx.remote.models.catalog() (formerly ctx.remote.session.modelCatalog())
      *     -> { default: {provider, model, reasoningEffort?},
      *          routableProviders, groups: [{id, name, models: [{id, name,
      *          reasoning?: {efforts: [{id, name}], defaultEffort?}}]}], failures }
@@ -293,21 +311,9 @@
         var at = ++generation
         var previous = store.get()
         sync({ status: previous.status === 'ready' ? 'ready' : 'loading', error: null })
-        var call
-        try {
-          call = childCtx.remote.session.modelCatalog()
-        } catch (error) {
-          fail(String(error))
-          return Promise.resolve(false)
-        }
-        return Promise.resolve(call).then(
-          function (response) {
+        return readModelCatalog(childCtx.remote).then(
+          function (catalog) {
             if (at !== generation) return false
-            if (!response || response.ok !== true) {
-              fail(failureText(response))
-              return false
-            }
-            var catalog = response.value
             var fallback = catalog.default
             sync({
               status: 'ready',
@@ -326,7 +332,7 @@
             return true
           },
           function (error) {
-            if (at === generation) fail(String(error))
+            if (at === generation) fail(String((error && error.message) || error))
             return false
           },
         )

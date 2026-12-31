@@ -18,31 +18,48 @@
     // 预设列表缓存：挂载（=菜单打开）时拉一次，后续打开立即显示 + 可后台刷新。
     var modeSwitchStore = createStore({ presets: [], currentBySession: {} })
 
-    // 解析 remote.agentPresets.list() 的返回（AgentPresetRoster = { presets: [...] }）。
+    // 两个页面共用一套预设信息。缓存原始名称而非本地化结果，切换语言后重新求值。
+    function presetTabLabel(preset) {
+      switch (preset.id) {
+        case 'standard': return t('prompts.tab.standard')
+        case 'ptc': return t('prompts.tab.ptc')
+        case 'cordis': return t('prompts.tab.cordis')
+        case 'minimal': return t('prompts.tab.minimal')
+        default: return preset.name || preset.id
+      }
+    }
+
+    // 兼容 RemoteResult<AgentPresetRoster>、裸 roster 和 Host builtins 路由里的数组。
     function extractModePresets(response) {
       var roster = response && typeof response.ok === 'boolean' ? (response.ok === true ? response.value : null) : response
       var list = roster && Array.isArray(roster.presets) ? roster.presets : Array.isArray(roster) ? roster : []
       var out = []
+      var seen = new Set()
       for (var i = 0; i < list.length; i++) {
         var row = list[i]
-        if (!row || !row.id) continue
+        if (!row || typeof row.id !== 'string' || !row.id.trim() || seen.has(row.id)) continue
+        seen.add(row.id)
         out.push({
-          id: String(row.id),
-          label: typeof row.name === 'string' && row.name.trim() !== '' ? row.name : String(row.id),
+          id: row.id,
+          name: typeof row.name === 'string' ? row.name.trim() : '',
           isDefault: row.isDefault === true,
+          broken: typeof row.broken === 'string' ? row.broken : !!row.broken,
         })
       }
       return out
     }
 
-    // 拉一次预设列表落到 store（store 已有就不覆盖，保留缓存）。
+    // 每次菜单打开都刷新。只采用最新请求，失败时保留上一次成功的列表。
+    var modeRosterRequest = 0
     function fetchModePresets(child) {
       var agentPresets = child && child.remote && child.remote.agentPresets
       if (!agentPresets || typeof agentPresets.list !== 'function') return
+      var request = ++modeRosterRequest
       try {
-        agentPresets
+        return agentPresets
           .list()
           .then(function (response) {
+            if (request !== modeRosterRequest) return
             // Remote methods return RemoteResult<{...}>. Keep a bare-roster
             // fallback for older hosts, but never treat { ok:false } as an
             // empty successful catalog (that made the menu silently vanish).
@@ -51,10 +68,9 @@
               console.warn('[dshp mode-switch] 预设列表读取失败：' + error)
               return
             }
-            var list = extractModePresets(response)
-            if (list.length > 0 && modeSwitchStore.get().presets.length === 0) {
-              modeSwitchStore.set({ presets: list, currentBySession: modeSwitchStore.get().currentBySession || {} })
-            }
+            var roster = response && response.ok === true ? response.value : response
+            if (!Array.isArray(roster) && !(roster && Array.isArray(roster.presets))) return
+            modeSwitchStore.set({ presets: extractModePresets(response), currentBySession: modeSwitchStore.get().currentBySession || {} })
           })
           .catch(function () {})
       } catch (error) {}
@@ -216,12 +232,14 @@
         var openState = props && typeof props.useMenuOpenState === 'function' ? props.useMenuOpenState() : null
         var closeMenu = openState && typeof openState[1] === 'function' ? function () { openState[1](false) } : null
 
+        var menuOpen = !openState || openState[0] !== false
         React.useEffect(
           function () {
-            if (modeSwitchStore.get().presets.length === 0) fetchModePresets(child)
-            if (sessionId) requestCurrentMode(child, sessionId)
+            if (!menuOpen || !sessionId) return
+            fetchModePresets(child)
+            requestCurrentMode(child, sessionId)
           },
-          [sessionId],
+          [sessionId, menuOpen],
         )
 
         // While the card is open, follow the anchor (the portaled menu card
@@ -278,6 +296,8 @@
                   type: 'button',
                   role: 'menuitem',
                   className: 'dshp-mode-switch-item',
+                  title: preset.broken ? presetTabLabel(preset) + ' — ' + preset.broken : preset.id,
+                  disabled: !!preset.broken,
                   // 条目指标与 Menu 的 .item 完全一致（34px 高 / 6px 8px /
                   // 13px 20px / hover 用 interactive-bg-hover 同一 token）。
                   style: {
@@ -293,13 +313,15 @@
                     fontSize: '13px',
                     lineHeight: '20px',
                     textAlign: 'left',
-                    cursor: 'pointer',
+                    cursor: preset.broken ? 'not-allowed' : 'pointer',
+                    opacity: preset.broken ? 0.65 : 1,
                     borderRadius: 'var(--dsw-radius-md, 8px)',
                   },
                   onMouseEnter: function (event) { event.currentTarget.style.background = 'var(--dsw-alias-interactive-bg-hover)' },
                   // 鼠标离开要把当前项自己的淡底放回去，不能一律清成透明
                   onMouseLeave: function (event) { event.currentTarget.style.background = selected ? MODE_SWITCH_SELECTED_BG : 'transparent' },
                   onClick: function () {
+                    if (preset.broken) return
                     setCardOpen(false)
                     requestModeSwitch(child, sessionId, preset.id)
                     if (closeMenu) closeMenu()
@@ -320,8 +342,8 @@
                     },
                   },
                 ),
-                React.createElement('span', { style: { flex: '1 1 auto', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, preset.label),
-                preset.isDefault
+                React.createElement('span', { style: { flex: '1 1 auto', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, presetTabLabel(preset)),
+                preset.broken ? t('prompts.unavailable') : preset.isDefault
                   ? React.createElement(
                       'span',
                       {

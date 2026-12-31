@@ -33,6 +33,12 @@ jobs:
       - name: Verify Client bundle
         run: npm run check:client
 
+      - name: Run DSH compatibility regressions
+        run: npm run test:compat
+
+      - name: Test Intelligent UI component
+        run: npm run test:intelligent-ui
+
       - name: Pack release tarball
         run: |
           mkdir -p release

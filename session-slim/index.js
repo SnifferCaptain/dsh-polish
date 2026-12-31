@@ -587,8 +587,22 @@ export function apply(ctx, config) {
       var visibleSessions = Array.isArray(visibleResult) ? visibleResult : visibleResult && Array.isArray(visibleResult.items) ? visibleResult.items : null
       if (!visibleSessions) throw new Error('sessionController.list 返回值无效')
       for (var vi = 0; vi < visibleSessions.length; vi++) {
-        var visibleId = visibleSessions[vi] && (visibleSessions[vi].sessionId || visibleSessions[vi].id)
-        if (visibleId) visibleById[visibleId] = true
+        var item = visibleSessions[vi]
+        var visibleId = item && (item.sessionId || item.id)
+        if (!visibleId) continue
+        visibleById[visibleId] = true
+        // Host SessionStore.list is a method, not the Client snapshot store.
+        // Both generations publish list projections; 0.3+ may have no legacy
+        // session_projcache directory at all (e.g. SQLite persistence).
+        var hints = item.projections
+        if (!hints || !hints.values || liveById[visibleId]?.projectionValues) continue
+        var projected = {
+          id: visibleId, cwd: item.cwd, origin: item.origin, parentId: item.parentSessionId,
+          running: item.running, projectionValues: hints.values, asOfSeq: hints.asOfSeq,
+          live: hints.kind === 'sequenced' || item.agentAvailable === true,
+        }
+        live.push(projected)
+        if (projected.live) liveById[visibleId] = projected
       }
     } catch (error) {
       // 可见性无法确认时宁可暂时不展示、不允许提交，也不能把持久化孤儿
@@ -682,7 +696,18 @@ export function apply(ctx, config) {
       // 语料不可用时的 0.4.73 回退：subagent 整类跳过。
       if (!haveCorpus && s.origin === 'subagent') continue
       var liveTitle = typeof pv.title === 'string' ? pv.title : typeof s.title === 'string' ? s.title : null
-      var livePressure = pv.contextPressure || null
+      // 0.4 excludes contextPressure from list summaries; read only the
+      // requested projection from the live store / existing state cache.
+      var livePressure = pv.contextPressure || coldById[s.id]?.rowsMap?.contextPressure?.val
+      if (!livePressure) {
+        try {
+          var projections = ctx.get?.('sessionProjections')
+          var session = s.live && ctx.sessions.get?.(s.id)
+          var block = session ? projections?.getProjections?.(session, ['contextPressure'])
+            : corpusById[s.id] && projections?.getProjectionsFromCache?.(corpusById[s.id], ['contextPressure'])
+          livePressure = block?.values?.contextPressure
+        } catch (error) {}
+      }
       var liveSelection = pv.modelSelection || null
       var liveAgentPreset = typeof pv.agentPreset === 'string' ? pv.agentPreset : null
       if (!liveAgentPreset && corpusById[s.id] && typeof corpusById[s.id].agentPreset === 'string') {
@@ -690,7 +715,7 @@ export function apply(ctx, config) {
       }
       var cwd = typeof s.cwd === 'string' ? s.cwd : null
       var coldRec = coldById[s.id]
-      var headerSeq = coldRec && typeof coldRec.maxSeq === 'number' ? coldRec.maxSeq : -1
+      var headerSeq = typeof s.asOfSeq === 'number' ? s.asOfSeq : coldRec ? coldRec.maxSeq : -1
       pushRow({
         id: s.id,
         project: projectOf(cwd),
@@ -699,12 +724,12 @@ export function apply(ctx, config) {
         title: liveTitle,
         events: headerSeq + 1,
         fileBytes: typeof fileSizes[s.id] === 'number' ? fileSizes[s.id] : null,
-        ctxTokens: livePressure && typeof livePressure.surfaceTokens === 'number' ? livePressure.surfaceTokens : null,
+        ctxTokens: livePressure?.projectedTokens ?? livePressure?.pressureTokens ?? livePressure?.surfaceTokens ?? null,
         ctxWindow: livePressure && typeof livePressure.contextWindow === 'number' ? livePressure.contextWindow : null,
         provider: liveSelection && liveSelection.lastUsed ? liveSelection.lastUsed.provider : null,
         model: liveSelection && liveSelection.lastUsed ? liveSelection.lastUsed.model : null,
         effort: liveSelection && liveSelection.lastUsed && liveSelection.lastUsed.reasoningEffort ? liveSelection.lastUsed.reasoningEffort : null,
-        live: true,
+        live: s.live !== false,
         running: !!(s.running || running[s.id]),
         archived: archived.indexOf(s.id) >= 0,
         parent: s.origin === 'subagent' && s.parentId ? s.parentId : corpusById[s.id] && corpusById[s.id].origin === 'subagent' && corpusById[s.id].parentSession ? corpusById[s.id].parentSession : null,
@@ -1543,7 +1568,15 @@ export function apply(ctx, config) {
     if (row.cwd) {
       try {
         if (!ctx.workspaceRegistry || typeof ctx.workspaceRegistry.resolveByPath !== 'function') throw new Error('workspaceRegistry.resolveByPath 不可用')
-        workspace = await ctx.workspaceRegistry.resolveByPath(row.cwd)
+        // 新版允许多个工作区共用主目录；显式归属优先于路径。
+        workspace = ctx.workspaceRegistry.resolveBySession?.(id)
+        if (!workspace && typeof ctx.workspaceRegistry.findByMainDirectory === 'function') {
+          var candidates = await ctx.workspaceRegistry.findByMainDirectory(row.cwd)
+          if (candidates.length > 1) throw new Error('同一目录对应多个工作区，无法确认原会话归属')
+          workspace = candidates[0]
+        } else if (!workspace) {
+          workspace = await ctx.workspaceRegistry.resolveByPath(row.cwd)
+        }
       } catch (error) {
         var workspaceLookupError = new Error('无法确认会话工作区归属，已停止以保护旧会话：' + ((error && error.message) || error))
         workspaceLookupError.code = 'SLIM_WORKSPACE_LOOKUP_FAILED'
@@ -1688,7 +1721,19 @@ export function apply(ctx, config) {
     if (setup) createArgs.setup = setup
     var newHandle = null
     try {
-      newHandle = await ctx.agents.create(createArgs)
+      if (typeof ctx.agents.createFromData === 'function') {
+        // 0.3 分离 SessionData；0.4 明确拒绝 agents.create({seed})。
+        // createFromData 从调用时起接手 writer（包括失败清理），不再重试或二次关闭。
+        var dataService = ctx.get('sessionData')
+        if (!dataService || typeof dataService.create !== 'function') throw new Error('sessionData.create 不可用')
+        var start = { mode: 'create' }
+        if (modelOptions) start.agentOptions = modelOptions
+        if (setup) start.setup = setup
+        var data = await dataService.create(newId, seedMeta, { seed: seedEvents, inheritedEventCount: seedEvents.length })
+        newHandle = await ctx.agents.createFromData(data, start)
+      } else {
+        newHandle = await ctx.agents.create(createArgs)
+      }
       job.newSessionId = newId
       job.newSessionState = 'created'
       if (ctx.agents && typeof ctx.agents.get === 'function' && !ctx.agents.get(newId)) {
@@ -1702,11 +1747,16 @@ export function apply(ctx, config) {
       // 0.4.97：工具集自检——新会话的工具数应与旧会话一致（模式组合确实挂上了）。
       // 数字写进 job.detail，页面上能直接看到（不再靠用户猜）。
       try {
-        if (ctx.tools && typeof ctx.tools.schemas === 'function') {
+        if (ctx.tools && (typeof ctx.tools.schemas === 'function' || typeof ctx.tools.getAll === 'function')) {
           var newAgent = ctx.agents.get(newId)
           var oldAgent = ctx.agents.get(id)
-          toolCountBefore = oldAgent ? ctx.tools.schemas(oldAgent).length : -1
-          toolCountAfter = newAgent ? ctx.tools.schemas(newAgent).length : -1
+          if (typeof ctx.tools.schemas === 'function') {
+            toolCountBefore = oldAgent ? ctx.tools.schemas(oldAgent).length : -1
+            toolCountAfter = newAgent ? ctx.tools.schemas(newAgent).length : -1
+          } else {
+            toolCountBefore = oldAgent ? ctx.tools.getAll(oldAgent).length : -1
+            toolCountAfter = newAgent ? ctx.tools.getAll(newAgent).length : -1
+          }
           job.detail =
             '模式组合 ' + (presetId || '未指定') + '：工具 ' + toolCountBefore + ' → ' + toolCountAfter
           if (toolCountBefore > 0 && toolCountAfter === 0) {
@@ -2066,7 +2116,8 @@ export function apply(ctx, config) {
     var timer = ctx.interval(watchdogTick, 5000)
     return function () {
       try {
-        timer.dispose()
+        if (typeof timer === 'function') timer()
+        else timer.dispose()
       } catch (error) {}
     }
   }, 'session-slim: queue watchdog')

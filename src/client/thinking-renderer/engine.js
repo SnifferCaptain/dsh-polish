@@ -128,7 +128,7 @@
         var session = reg && reg.session
         var sessionId = reg && reg.sessionId
         if (!session || !sessionId) return
-        if (typeof session.projections !== 'function' || typeof session.page !== 'function') return
+        if (typeof session.projections !== 'function') return
         if (state.refreshing) return
         state.refreshing = true
         var seq = (state.refreshSeq = (state.refreshSeq || 0) + 1)
@@ -137,14 +137,11 @@
           state.refreshing = false
         }
         function pageWith(throughSeq) {
-          return Promise.resolve(
-            session.page({ address: address, throughSeq: throughSeq, maxMessages: 500 }),
-          ).then(function (response) {
+          return readSessionPage(session, { address: address, throughSeq: throughSeq, maxMessages: 500 }).then(function (page) {
             settle()
             if (state.refreshSeq !== seq) return
-            if (!response || response.ok !== true || !response.value || !response.value.records) return
             var events = []
-            var records = response.value.records
+            var records = page.records
             for (var i = 0; i < records.length; i++) {
               var ev = records[i] && records[i].event
               if (ev) events.push(ev)
@@ -153,18 +150,7 @@
             if (start !== null) state.eventStart = start
           })
         }
-        Promise.resolve(session.projections({ sessionId: sessionId }))
-          .then(function (projection) {
-            var asOf =
-              projection &&
-              projection.ok === true &&
-              projection.value &&
-              typeof projection.value.asOfSeq === 'number'
-                ? projection.value.asOfSeq
-                : 0
-            return pageWith(asOf)
-          })
-          .catch(settle)
+        readSessionCut(session, sessionId).then(pageWith).catch(settle)
       }
 
       function formatSec(s) {

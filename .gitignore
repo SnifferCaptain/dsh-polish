@@ -7,8 +7,11 @@
 /release-diag/
 *.tsbuildinfo
 
-# 测试代码、测试夹具与本地测试工具不进入发布仓库
-/test/
+# 旧的本地测试夹具不提交；智能界面回归测试随组件源码提交，不进 npm 包。
+/test/*
+!/test/intelligent-ui/
+!/test/*.test.js
+!/test/runtime-prompts.js
 /tools/visualize-test/
 /coverage/
 /.nyc_output/

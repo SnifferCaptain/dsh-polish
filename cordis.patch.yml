@@ -1,7 +1,6 @@
 # dsh-polish bundle patch.
 #
-# Eighteen Loader rows: one bundle row plus seventeen independently toggleable
-# components. Each row's
+# One bundle row plus independently toggleable components. Each row's
 # `name` must be an importable module specifier (the Loader calls
 # `tree.import(name)`), so the component rows point at subpath exports of this
 # package rather than at colon-qualified ids.
@@ -158,3 +157,9 @@
     # cannot veto that write, so the guard re-attaches afterwards.
     - id: 'dsh-polish:workspace-guard'
       name: 'dsh-polish/workspace-guard'
+
+    # Experimental completed-reply charts and form submissions. The row switch
+    # gates the Host projection / prompt / route and the shared Client's slot.
+    - id: 'dsh-polish:intelligent-ui'
+      name: 'dsh-polish/intelligent-ui'
+      disabled: true

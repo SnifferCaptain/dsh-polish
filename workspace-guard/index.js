@@ -20,6 +20,7 @@ export function apply(ctx, config) {
   if (config && config.enabled === false) return
 
   const intervalMs = Math.max(1000, Math.min(60000, Number(config && config.intervalMs) || 5000))
+  let stopped = false
   let running = false
   let pending = false
   let lastMembership = new Map()
@@ -63,6 +64,7 @@ export function apply(ctx, config) {
   }
 
   async function reconcile(reason) {
+    if (stopped) return
     if (running) {
       pending = true
       return
@@ -80,19 +82,33 @@ export function apply(ctx, config) {
         const header = snapshot && snapshot.header
         const id = header && String(header.id || '')
         const cwd = header && typeof header.cwd === 'string' ? header.cwd : ''
-        if (!id || !cwd) continue
+        if (stopped) return
+        if (!id || !cwd || attached.has(id)) continue
+        const registry = ctx.workspaceRegistry
         let workspace
         try {
-          workspace = await ctx.workspaceRegistry.resolveByPath(cwd)
+          // Newer registries allow several workspaces per directory. A filtered
+          // sessionIds view can also omit an existing durable owner.
+          if (registry.resolveBySession?.(id)) continue
+          if (typeof registry.findByMainDirectory === 'function') {
+            const candidates = await registry.findByMainDirectory(cwd)
+            if (candidates.length !== 1) continue
+            workspace = candidates[0]
+          } else {
+            workspace = await registry.resolveByPath(cwd)
+          }
         } catch (error) {
-          // Missing/deleted directories remain valid registry candidates; the
-          // official registry will account for them when the path returns.
+          // Missing/deleted directories are not eligible for reconciliation.
           continue
         }
-        if (!workspace) continue
-        const members = new Set((workspace.sessionIds || []).map(String))
-        if (members.has(id) || attached.has(id)) continue
-        await workspace.attachSession(id)
+        if (stopped) return
+        if (!workspace || registry.resolveBySession?.(id) || workspace.sessionIds?.includes(id)) continue
+        try {
+          await workspace.attachSession(id)
+        } catch (error) {
+          ctx.logger.warn(`[dsh-polish:workspace-guard] cannot attach ${id}: ${String(error)}`)
+          continue
+        }
         attached.add(id)
         ctx.logger.warn(
           `[dsh-polish:workspace-guard] re-attached session ${id} to workspace ${workspace.id} (${reason})`,
@@ -122,6 +138,8 @@ export function apply(ctx, config) {
   const stopStartup = ctx.timer.timeout(() => void reconcile('startup'), 250)
 
   ctx.effect(() => () => {
+    stopped = true
+    pending = false
     stopCreated()
     stopDomain()
     stopInterval()

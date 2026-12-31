@@ -2,17 +2,10 @@
     //
     // 组件 J：自定义系统提示词。两个界面：
     //   1) 行详情页（plugins.row.config）：总开关（实时关断，无需重启）。
-    //   2) 设置 → 提示词设置（settings.section）：主界面，三个顶层 tab（1.1.1，
-    //      系统提示词编写与模式选择分开，不再共享一个面板）：
-    //      · 系统提示词：模板库（4 个内置只读默认 + 自定义 CRUD，编辑器为
-    //        独立虚线卡片、纵向字段）+ 内置模板查看（模板原文，{{变量}} 原样保留）；
-    //      · 模式选择：每个模式（standard/ptc/cordis/minimal）用哪份提示词
-    //        （下拉 + 四个一键模板）+「模型实际看到的」最终形态预览
-    //        （内置 = DSH 默认；替换 = 你的文本；附加 = 你的文本 + DSH 默认）；
-    //      · 工具提示：只改描述文本，不改参数与行为——工具 JSON 定义
-    //        走 API 参数独立下发。
+    //   2) 设置 → 提示词设置（settings.section）：系统提示词模板库与查看、
+    //      按模式选模板与预览、工具提示、上下文嵌入。
     //
-    // 数据：host 半每 1s 对齐「激活条目 + 模式」并注册 systemPrompt section；
+    // Host 提供当前模式列表及各模式自己的默认模板；
     // 水幕捕获的 preview 文本（volatile）由本页读 form 快照展示。本页用
     // configForms.describe() 共享镜像的 subscribe 驱动重渲染（与插件页的
     // useConfigurations 同一条真源），写走 form.mutate(ops, revision)。
@@ -20,27 +13,19 @@
     var PROMPTS_MAX_NAME = 24
     var PROMPTS_MAX_CONTENT = 20000
     var TOOL_PROMPT_MAX = 2000
-     var PROMPTS_PRESETS = [
-       { id: 'standard', label: t('prompts.preset.standard'), note: t('prompts.preset.standard.note') },
-       { id: 'ptc', label: 'ptc', note: t('prompts.preset.ptc.note') },
-       { id: 'cordis', label: t('prompts.preset.cordis'), note: t('prompts.preset.cordis.note') },
-       { id: 'minimal', label: t('prompts.preset.minimal'), note: t('prompts.preset.minimal.note') },
-     ]
-    // 0.4.90：每个模式各自一个**内置只读**的默认提示词模板（单射：
-    // mode -> builtin:<mode>）。它们是「该模式自己的 DSH 默认提示词」，
-    // 不是可编辑的自定义条目，也不是笼统的一个「默认提示词模板」。
-    // 每个模式的下拉默认选中它自己这一项；用户可另选自定义模板。
-    var PROMPTS_BUILTINS = [
-      { id: 'builtin:standard', mode: 'standard', label: t('prompts.builtin.standard') },
-      { id: 'builtin:ptc', mode: 'ptc', label: t('prompts.builtin.ptc') },
-      { id: 'builtin:cordis', mode: 'cordis', label: t('prompts.builtin.cordis') },
-      { id: 'builtin:minimal', mode: 'minimal', label: t('prompts.builtin.minimal') },
-    ]
-    function builtinLabelOf(id) {
-      for (var bi = 0; bi < PROMPTS_BUILTINS.length; bi++) {
-        if (PROMPTS_BUILTINS[bi].id === id) return PROMPTS_BUILTINS[bi].label
+
+    function promptPreset(row) {
+      var label = presetTabLabel(row)
+      var builtin = /^(standard|ptc|cordis|minimal)$/.test(row.id)
+      return {
+        id: row.id,
+        label: label,
+        note: row.broken || (builtin ? t('prompts.preset.' + row.id + '.note') : row.id),
+        broken: row.broken,
+        isDefault: row.isDefault,
+        builtinId: 'builtin:' + row.id,
+        builtinLabel: t('prompts.defaultFor', { name: label }),
       }
-      return ''
     }
 
     // 1.4.35：不再内置「节省 / 谨慎 / 牧羊人 / 文科生」四个一键模板。保留一份由用户
@@ -131,7 +116,7 @@
     function promptSeg(items, value, onChange, label) {
       return React.createElement(
         'div',
-        { className: 'dshp-seg', role: 'tablist', 'aria-label': label },
+        { className: 'dshp-seg', role: 'tablist', 'aria-label': label, style: { overflowX: 'auto', gridAutoColumns: 'max-content' } },
         items.map(function (item) {
           return React.createElement(
             'button',
@@ -142,8 +127,10 @@
               'aria-selected': value === item.id ? 'true' : 'false',
               className: 'dshp-seg-item',
               title: item.title,
+              disabled: !!item.broken,
+              style: item.broken ? { opacity: 0.65, cursor: 'not-allowed' } : undefined,
               onClick: function () {
-                onChange(item.id)
+                if (!item.broken) onChange(item.id)
               },
             },
             item.label,
@@ -294,10 +281,7 @@
                     var r = ns[i]
                     var v = r.value || {}
                     var pv = v.preview || {}
-                    var tl = {}
-                    if (v.toolPrompts && typeof v.toolPrompts === 'object') {
-                      for (var tk in v.toolPrompts) tl[tk] = 1
-                    }
+                    var tools = [v.toolPromptModes, v.toolPromptMode, v.toolPrompts]
                     return [
                       r.revision,
                       
@@ -310,7 +294,7 @@
                        JSON.stringify(v.activeByPreset || {}),
                        JSON.stringify(v.builtins || []),
                        v.active || '',
-                      JSON.stringify(tl),
+                      JSON.stringify(tools),
                       contextSig(v),
                       
                       v.enabled === false ? 0 : 1,
@@ -348,31 +332,35 @@
         // mode（模式选择：每模式生效提示词 + 最终形态预览）/ tools（工具提示）。
         // drafts/mode 懒填充：初值取自行设置，用户编辑后本地优先（保存前不回读）。
         var [page, setPage] = React.useState('system')
-         var [selectedPreset, setSelectedPreset] = React.useState('standard')
+        var [requestedPreset, setSelectedPreset] = React.useState(null)
         var [toolDrafts, setToolDrafts] = React.useState(null)
+        var [manualTool, setManualTool] = React.useState('')
         var [toolMode, setToolMode] = React.useState(null)
-  var [toolModes, setToolModes] = React.useState(null)
-         var [toolCatalog, setToolCatalog] = React.useState(null)
-         var [toolCatalogUpdatedAt, setToolCatalogUpdatedAt] = React.useState(0)
-         var toolCatalogOpened = React.useRef(false)
-         var toolCatalogBusy = React.useRef(false)
-         var [remoteBuiltins, setRemoteBuiltins] = React.useState(null)
-           // 1.4.1 上下文嵌入 tab：编辑草稿（首次进入时从当前设置初始化；
-           // 之后的 volatile 捕获写入不回写草稿，避免覆盖正在编辑的内容）。
-           var [ctxDraft, setCtxDraft] = React.useState(null)
-         React.useEffect(
-           function () {
-             var stopped = false
-             fetch('/api/dshp/prompts/builtins')
-               .then(function (res) { return res && res.ok ? res.json() : null })
-               .then(function (data) {
-                 if (!stopped && data && Array.isArray(data.builtins) && data.builtins.length > 0) setRemoteBuiltins(data.builtins)
-               })
-               .catch(function () {})
-             return function () { stopped = true }
-           },
-           [],
-         )
+        var [toolModes, setToolModes] = React.useState(null)
+        var [toolCatalog, setToolCatalog] = React.useState(null)
+        var [toolCatalogUpdatedAt, setToolCatalogUpdatedAt] = React.useState(0)
+        var toolCatalogOpened = React.useRef(false)
+        var toolCatalogBusy = React.useRef(false)
+        var [remoteBuiltins, setRemoteBuiltins] = React.useState(null)
+        var [remotePresets, setRemotePresets] = React.useState(null)
+        var [presetRefresh, setPresetRefresh] = React.useState(0)
+        var [presetError, setPresetError] = React.useState(false)
+        var [ctxDraft, setCtxDraft] = React.useState(null)
+        React.useEffect(function () {
+          if (page === 'contexts') return
+          var stopped = false
+          fetch('/api/dshp/prompts/builtins')
+            .then(function (res) { return res && res.ok ? res.json() : null })
+            .then(function (data) {
+              if (stopped) return
+              if (!data || data.ok === false || !Array.isArray(data.builtins)) throw new Error('preset catalog unavailable')
+              setRemoteBuiltins(data.builtins)
+              setRemotePresets(Array.isArray(data.presets) ? data.presets : null)
+              setPresetError(false)
+            })
+            .catch(function () { if (!stopped) setPresetError(true) })
+          return function () { stopped = true }
+        }, [page, presetRefresh])
         // 工具目录不依赖 session，也不会自动刷新；
         
         // 页面打开时读取一次，之后只允许用户手动刷新
@@ -397,15 +385,24 @@
         if (form && form.state && form.state.status === 'ready' && form.state.value) value = form.state.value
         var customs = listCustoms(value)
         var activeByPreset = value.activeByPreset && typeof value.activeByPreset === 'object' ? value.activeByPreset : {}
-         // 0.4.90：默认选中「该模式自己的内置模板」（单射）。兼容旧数据：
-         // activeByPreset/value.active === 'default' 只代表该模式的 DSH 默认，
-         // 在 UI 中归一化成对应的 builtin:<mode> 项。
-         var activeRaw = typeof activeByPreset[selectedPreset] === 'string' && activeByPreset[selectedPreset]
-           ? activeByPreset[selectedPreset]
-           : selectedPreset === 'standard' && typeof value.active === 'string' && value.active
-             ? value.active
-             : ''
-         var active = activeRaw && activeRaw !== 'default' ? activeRaw : 'builtin:' + selectedPreset
+        var builtinList = Array.isArray(value.builtins) ? value.builtins : []
+        var remoteList = Array.isArray(remoteBuiltins) ? remoteBuiltins : builtinList
+        // 旧 Host 没有 presets，仍能从每条默认模板的 mode 还原实际列表。
+        var rows = remotePresets || remoteList.map(function (b) { return b && { id: b.mode } })
+        var presets = extractModePresets(rows).map(promptPreset)
+        var available = presets.filter(function (p) { return !p.broken })
+        var selected = available.find(function (p) { return p.id === requestedPreset }) ||
+          available.find(function (p) { return p.isDefault }) || available[0]
+        var selectedPreset = selected ? selected.id : ''
+        var presetNotice = presetError ? React.createElement('div', { className: 'dshp-note', role: 'status' }, t('mode.listFailed')) : null
+        // 旧版跨模式 builtin:*、已删除的模板及 default 实际都指向本模式默认。
+        function activeForPreset(id) {
+          var raw = activeByPreset[id] || (id === 'standard' ? value.active : '')
+          if (typeof raw === 'string' && raw !== 'default' && !raw.startsWith('builtin:') &&
+              customs.some(function (entry) { return entry.id === raw && promptTextValue(entry.content).trim() })) return raw
+          return 'builtin:' + id
+        }
+        var active = activeForPreset(selectedPreset)
         var previewByPreset = value.previewByPreset && typeof value.previewByPreset === 'object' ? value.previewByPreset : {}
          var preview = previewByPreset[selectedPreset] && typeof previewByPreset[selectedPreset] === 'object' ? previewByPreset[selectedPreset] : selectedPreset === 'standard' && value.preview && typeof value.preview === 'object' ? value.preview : {}
         var activeEntry = null
@@ -485,6 +482,7 @@
         )
 
         function requestRefresh() {
+          if (!toolDirty) setPresetRefresh(function (n) { return n + 1 })
           loadToolCatalog(true)
         }
 
@@ -562,27 +560,26 @@
           }
           var ops = [{ op: 'set', path: ['custom'], value: next }]
           if (active === entry.id) ops.push({ op: 'set', path: ['activeByPreset', selectedPreset], value: 'default' })
+          // 模板由所有模式共享；一并清理暂未加载的模式与旧版 standard 激活项。
+          var ids = new Set(Object.keys(activeByPreset).concat('standard'))
+          ids.forEach(function (id) {
+            if (id !== selectedPreset && activeForPreset(id) === entry.id) {
+              ops.push({ op: 'set', path: ['activeByPreset', id], value: 'default' })
+            }
+          })
           if (editor && editor.id === entry.id) setEditor(null)
           submit(ops)
         }
 
         // 0.4.91：宿主从 DSH 自己的 preset 定义里解析出的内置模板内容
         // （readDocument + preset scope 装配）——不需要「探测」。
-        var builtinMap = {}
-        var builtinList = Array.isArray(value.builtins) ? value.builtins : []
-        for (var bi0 = 0; bi0 < builtinList.length; bi0++) {
-          var bEntry = builtinList[bi0]
-          if (bEntry && typeof bEntry.id === 'string') builtinMap[bEntry.id] = bEntry
-        }
-        // 0.4.93：路由通道的内容覆盖设置行通道（更新鲜）。
-        var remoteList = Array.isArray(remoteBuiltins) ? remoteBuiltins : []
-        for (var bi1 = 0; bi1 < remoteList.length; bi1++) {
-          var rEntry = remoteList[bi1]
-          if (rEntry && typeof rEntry.id === 'string' && typeof rEntry.text === 'string' && rEntry.text.length > 0) {
-            builtinMap[rEntry.id] = rEntry
-          }
-        }
-        var builtinViewEntry = builtinView ? builtinMap[builtinView] || null : null
+        var builtinMap = Object.create(null)
+        builtinList.concat(remoteList).forEach(function (entry) {
+          if (!entry || typeof entry.id !== 'string') return
+          if (!builtinMap[entry.id] || entry.text || entry.template) builtinMap[entry.id] = entry
+        })
+        var viewedPreset = presets.find(function (p) { return !p.broken && p.builtinId === builtinView })
+        var builtinViewEntry = viewedPreset && builtinMap[builtinView]
         // 系统提示词页：内置模板查看（模板原文，{{变量}} 原样保留）。
         var viewText = builtinViewEntry
           ? promptTextValue(builtinViewEntry.template) || promptTextValue(builtinViewEntry.text)
@@ -590,7 +587,8 @@
         // 模式选择页：模型实际看到的——优先用宿主装配的 effective（preview.effective，
         // 当前装配的地面真相，变量已代入）；尚未生成时按模式本地近似：
         // 内置 = DSH 默认；整份替换 = 只有你的文本；附加 = 你的文本 + DSH 默认。
-        var modeDefaultText = promptTextValue(preview.defaultText)
+        var selectedBuiltin = selected && builtinMap[selected.builtinId]
+        var modeDefaultText = promptTextValue(preview.defaultText) || promptTextValue(selectedBuiltin && selectedBuiltin.text)
         var modeFinalText = promptTextValue(preview.effective)
         if (modeFinalText.length === 0) {
           if (activeEntry) {
@@ -662,38 +660,33 @@
 
         // ---------------------------------------------------- 1.2.0 重排版
         // 层次：分段控件（系统提示词 / 模式选择 / 工具提示）→ 各页内容。
-        // 逻辑层不动：selectedPreset / active / selectActive / customs / activeMode
-        // 等状态与 handler 全部沿用；只重排呈现。
-        var presetTabLabel = { standard: t('prompts.tab.standard'), ptc: 'ptc', cordis: t('prompts.tab.cordis'), minimal: t('prompts.tab.minimal') }
         var presetTabs = promptSeg(
-          PROMPTS_PRESETS.map(function (preset) {
-            return { id: preset.id, label: presetTabLabel[preset.id] || preset.id, title: preset.label + ' — ' + preset.note }
+          presets.map(function (preset) {
+            return {
+              id: preset.id,
+              label: preset.broken ? preset.label + ' · ' + t('prompts.unavailable') : preset.label,
+              title: preset.label + ' — ' + preset.note,
+              broken: preset.broken,
+            }
           }),
           selectedPreset,
           setSelectedPreset,
           t('prompts.tabLabel'),
         )
         // 每个模式当前用哪份提示词：模板库的行据此标出「被谁使用」。
-        var usedBy = {}
-        for (var up = 0; up < PROMPTS_PRESETS.length; up++) {
-          var upId = PROMPTS_PRESETS[up].id
-          var upRaw = typeof activeByPreset[upId] === 'string' && activeByPreset[upId]
-            ? activeByPreset[upId]
-            : upId === 'standard' && typeof value.active === 'string' && value.active
-              ? value.active
-              : ''
-          var upKey = upRaw && upRaw !== 'default' ? upRaw : 'builtin:' + upId
-          if (!usedBy[upKey]) usedBy[upKey] = []
-          usedBy[upKey].push(presetTabLabel[upId] || upId)
-        }
+        var usedBy = Object.create(null)
+        presets.forEach(function (preset) {
+          var id = activeForPreset(preset.id)
+          if (!usedBy[id]) usedBy[id] = []
+          usedBy[id].push(preset)
+        })
         function usedByTags(id) {
-          var names = usedBy[id] || []
-          return names.map(function (name) {
+          return (usedBy[id] || []).map(function (preset) {
             return React.createElement(
               'span',
-              { key: 'u:' + name, className: 'dshp-tag', title: name + ' 模式正在使用' },
-              React.createElement('i', { className: 'dshp-dot', 'data-tone': 'ok' }),
-              name,
+              { key: 'u:' + preset.id, className: 'dshp-tag', title: preset.broken || t('prompts.usedBy', { name: preset.label }) },
+              React.createElement('i', { className: 'dshp-dot', 'data-tone': preset.broken ? 'warn' : 'ok' }),
+              preset.label,
             )
           })
         }
@@ -710,9 +703,7 @@
           React.createElement(
             'optgroup',
             { label: t('prompts.builtinGroup') },
-            PROMPTS_BUILTINS.map(function (b) {
-              return React.createElement('option', { key: b.id, value: b.id }, b.label)
-            }),
+            selected ? React.createElement('option', { value: selected.builtinId }, selected.builtinLabel) : null,
           ),
           customs.length > 0
             ? React.createElement(
@@ -744,17 +735,20 @@
         // ---------------------------------------------------- 模板库
         // 内置默认只读（单射 mode -> builtin:mode）；自定义可编辑/删除。
         // 行尾只放操作；「被哪个模式使用」用绿点标签直接标在名称后。
-        var builtinRows = PROMPTS_BUILTINS.map(function (b) {
+        var builtinRows = presets.map(function (preset) {
+          var id = preset.builtinId
+          var entry = builtinMap[id]
+          var content = entry && (promptTextValue(entry.template) || promptTextValue(entry.text))
           return React.createElement(
             'div',
-            { key: b.id, className: 'dshp-trow' },
-            React.createElement('div', { className: 'dshp-trow-name' }, React.createElement('b', null, b.label), usedByTags(b.id)),
-            React.createElement('span', { className: 'dshp-tag' }, t('prompts.builtinTag')),
-            React.createElement('span', { className: 'dshp-trow-n' }, builtinMap[b.id] ? t('prompts.chars', { len: builtinMap[b.id].text.length }) : t('common.unparsed')),
+            { key: id, className: 'dshp-trow', title: preset.broken || preset.id },
+            React.createElement('div', { className: 'dshp-trow-name', style: { flexWrap: 'wrap' } }, React.createElement('b', null, preset.builtinLabel), usedByTags(id)),
+            React.createElement('span', { className: 'dshp-tag' }, preset.broken ? t('prompts.unavailable') : t('prompts.builtinTag')),
+            React.createElement('span', { className: 'dshp-trow-n' }, content ? t('prompts.chars', { len: content.length }) : t('common.unparsed')),
             React.createElement(
               'div',
               { className: 'dshp-trow-act' },
-              React.createElement('button', { type: 'button', className: 'dshp-btn-sm dshp-btn-ghost', onClick: function () { setBuiltinView(b.id) } }, t('common.view')),
+              React.createElement('button', { type: 'button', className: 'dshp-btn-sm dshp-btn-ghost', disabled: !!preset.broken || !content, onClick: function () { setBuiltinView(id) } }, t('common.view')),
             ),
           )
         })
@@ -762,7 +756,7 @@
           return React.createElement(
             'div',
             { key: entry.id, className: 'dshp-trow' },
-            React.createElement('div', { className: 'dshp-trow-name' }, React.createElement('b', null, entry.name), usedByTags(entry.id)),
+            React.createElement('div', { className: 'dshp-trow-name', style: { flexWrap: 'wrap' } }, React.createElement('b', null, entry.name), usedByTags(entry.id)),
             promptKindTag(customMode(entry)),
             React.createElement('span', { className: 'dshp-trow-n' }, t('prompts.chars', { len: promptTextValue(entry.content).length })),
             React.createElement(
@@ -903,22 +897,31 @@
         }
         if (toolMode === null) toolMode = value.toolPromptMode === 'replace' ? 'replace' : 'append'
         // 1.4.36：应用到模式（勾选的模式才会被改写；未勾选 = 保持 DSH 原描述）。
-        var savedToolModes = Array.isArray(value.toolPromptModes) ? value.toolPromptModes : PROMPTS_PRESETS.map(function (p) { return p.id })
-        if (toolModes === null) toolModes = savedToolModes
+        // 缺省 = 当前和将来的全部模式；显式 [] = 无。只在用户改动勾选时写名单，
+        // 不能因保存工具描述就把“全部”固化成当时已加载的几个模式。
+        var savedToolModes = Array.isArray(value.toolPromptModes) ? value.toolPromptModes : presets.map(function (p) { return p.id })
+        var checkedModes = toolModes === null ? savedToolModes : toolModes
         function toggleToolMode(id) {
           setToolModes(function (prev) {
             var base = prev === null ? savedToolModes : prev
-            var has = base.indexOf(id) >= 0
-            return PROMPTS_PRESETS.map(function (p) { return p.id }).filter(function (x) { return x === id ? !has : base.indexOf(x) >= 0 })
+            var next = base.includes(id) ? base.filter(function (other) { return other !== id }) : base.concat(id)
+            return next.length === savedToolModes.length && next.every(function (mode) { return savedToolModes.includes(mode) }) ? null : next
           })
         }
-        var toolList = Array.isArray(toolCatalog) ? toolCatalog : []
+        // Some PTC registries enumerate only run_code. A named override is
+        // presentation-only: it never registers a tool or makes one available.
+        var toolList = Array.isArray(toolCatalog) ? toolCatalog.slice() : []
+        var listed = new Set(toolList.map(function (tool) { return tool.name }))
+        for (var name of Object.keys(toolDrafts)) {
+          if (!listed.has(name)) toolList.push({ name: name, unlisted: true })
+        }
+        var manualName = manualTool.trim()
+        var canAddTool = writable && !busy && /^[\w.:$-]{1,128}$/.test(manualName) &&
+          !listed.has(manualName) && !(manualName in toolDrafts) && !(manualName in Object.prototype)
         function setToolDraft(name, text) {
           setToolDrafts(function (prev) {
-            var next = {}
-            for (var k in prev) next[k] = prev[k]
-            if (text) next[name] = text
-            else delete next[name]
+            var next = Object.assign(Object.create(null), prev || savedToolPrompts)
+            next[name] = text // keep a cleared, unlisted editor mounted until save
             return next
           })
         }
@@ -928,11 +931,12 @@
           for (var k in toolDrafts) {
             if (typeof toolDrafts[k] === 'string' && toolDrafts[k].trim() !== '') out[k] = toolDrafts[k]
           }
-          submit([
+          var ops = [
             { op: 'set', path: ['toolPromptMode'], value: toolMode },
-            { op: 'set', path: ['toolPromptModes'], value: toolModes },
             { op: 'set', path: ['toolPrompts'], value: out },
-          ])
+          ]
+          if (toolModes !== null) ops.push({ op: 'set', path: ['toolPromptModes'], value: toolModes })
+          submit(ops)
         }
 
         var customizedCount = 0
@@ -956,8 +960,8 @@
           for (var sk = 0; sameShape && sk < key1.length; sk++) {
             if (key1[sk] !== key2[sk] || uns1[key1[sk]] !== uns2[key2[sk]]) sameShape = false
           }
-          var modesNow = (toolModes || []).slice().sort().join(',')
-          var modesSaved = savedToolModes.slice().sort().join(',')
+          var modesNow = JSON.stringify(checkedModes.slice().sort())
+          var modesSaved = JSON.stringify(savedToolModes.slice().sort())
           toolDirty = !sameShape || toolMode !== (value.toolPromptMode === 'replace' ? 'replace' : 'append') || modesNow !== modesSaved
         })()
         var toolRows = []
@@ -975,6 +979,7 @@
                   'div',
                   { className: 'dshp-tool-h' },
                   React.createElement('code', null, tool.name),
+                  tool.unlisted ? React.createElement('span', { className: 'dshp-note' }, t('prompts.unlistedTool')) : null,
                   custom ? React.createElement('span', { className: 'dshp-tag', 'data-tone': 'accent' }, t('prompts.customized')) : null,
                 ),
                 tool.description
@@ -1210,10 +1215,8 @@
             ),
           )
         } else {
-          var builtinView2 = builtinMap['builtin:' + selectedPreset] || null
-          var ctBuiltinText = builtinView2
-            ? promptTextValue(builtinView2.template) || promptTextValue(builtinView2.text)
-            : ''
+          var ctBuiltinText = promptTextValue(selectedBuiltin && selectedBuiltin.template) ||
+            promptTextValue(selectedBuiltin && selectedBuiltin.text) || promptTextValue(preview.defaultTemplate) || modeDefaultText
           currentTemplateBlock = React.createElement(
             'div',
             { className: 'dshp-section' },
@@ -1230,7 +1233,7 @@
               React.createElement(
                 'div',
                 { className: 'dshp-code-head' },
-                React.createElement('code', null, builtinLabelOf('builtin:' + selectedPreset) || 'builtin:' + selectedPreset),
+                React.createElement('code', null, selected && selected.builtinLabel),
                 React.createElement('span', { className: 'dshp-spacer' }),
                 React.createElement(
                   'button',
@@ -1248,10 +1251,16 @@
         }
 
         if (page === 'mode') {
+          if (!selected) return React.createElement(
+            'div', { className: 'dshp-form' }, pageTabs, presetTabs,
+            presetNotice || React.createElement('div', { className: 'dshp-note' },
+              remotePresets === null && !presets.length && remoteBuiltins === null ? t('common.refreshing') : t('prompts.noModes')),
+          )
           return React.createElement(
             'div',
             { className: 'dshp-form' },
             pageTabs,
+            presetNotice,
             // 1.4.36：模式选择不再嵌在卡片里（之前是 分段 套 卡片 套 分段，层级太乱）。
             React.createElement('div', { className: 'dshp-section-head' }, presetTabs),
             React.createElement(
@@ -1351,19 +1360,35 @@
                 { className: 'dshp-checks' },
                 React.createElement('span', { className: 'dshp-note' }, t('prompts.toolModes')),
                 React.createElement('span', { className: 'dshp-hint' }, t('prompts.toolModesHint')),
-                PROMPTS_PRESETS.map(function (preset) {
+                presetNotice,
+                presets.map(function (preset) {
                   return React.createElement(
                     'label',
-                    { key: preset.id, className: 'dshp-check' },
+                    { key: preset.id, className: 'dshp-check', title: preset.note, style: { overflowWrap: 'anywhere' } },
                     React.createElement('input', {
                       type: 'checkbox',
-                      checked: (toolModes || []).indexOf(preset.id) >= 0,
-                      disabled: !writable || busy,
-                      onChange: function () { toggleToolMode(preset.id) },
+                      checked: checkedModes.includes(preset.id),
+                      disabled: !!preset.broken || !writable || busy,
+                      onChange: function () { if (!preset.broken) toggleToolMode(preset.id) },
                     }),
-                    preset.id === 'cordis' ? t('prompts.tab.cordis') : preset.id === 'standard' ? t('prompts.tab.standard') : preset.id === 'minimal' ? t('prompts.tab.minimal') : 'ptc',
+                    preset.broken ? preset.label + ' · ' + t('prompts.unavailable') : preset.label,
                   )
                 }),
+              ),
+              React.createElement('div', { className: 'dshp-section-head' },
+                React.createElement('input', {
+                  type: 'text', className: 'dshp-text-input', value: manualTool, maxLength: 128,
+                  placeholder: t('prompts.manualTool'), 'aria-label': t('prompts.manualTool'),
+                  disabled: !writable || busy, onChange: function (event) { setManualTool(event.target.value) },
+                }),
+                React.createElement('button', {
+                  type: 'button', className: 'dshp-btn-sm', disabled: !canAddTool,
+                  onClick: function () {
+                    if (!canAddTool) return
+                    setToolDraft(manualName, '')
+                    setManualTool('')
+                  },
+                }, t('prompts.addTool')),
               ),
               toolList.length === 0
                 ? React.createElement('div', { className: 'dshp-hint' }, t('prompts.emptyCatalog'))
@@ -1695,8 +1720,7 @@
           }
           var ceCompactionBlock = ceCompactionRow()
 
-          // 1.4.18：压缩检查点的前缀句。核心 frameSummary() 写的是
-          // `前缀句 + "\n\n<compacted-summary>"`；这里只改前缀句。
+          // 只为新摘要添加前缀，不替换 DSH 固定的开场白。
           function ceCheckpointRow() {
             var label = t('prompts.ctx.section.checkpoint')
             return React.createElement(
@@ -1898,7 +1922,8 @@
             React.createElement(
               'div',
               { className: 'dshp-lib' },
-              React.createElement('div', { className: 'dshp-lib-h' }, t('prompts.builtinDefault'), React.createElement('span', null, String(PROMPTS_BUILTINS.length))),
+              React.createElement('div', { className: 'dshp-lib-h' }, t('prompts.builtinDefault'), React.createElement('span', null, String(presets.length))),
+              presetNotice,
               builtinRows,
               React.createElement(
                 'div',
@@ -1923,7 +1948,7 @@
                 React.createElement(
                   'div',
                   { className: 'dshp-code-head' },
-                  React.createElement('b', { style: { fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } }, builtinViewEntry.label || builtinLabelOf(builtinView)),
+                  React.createElement('b', { style: { fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } }, viewedPreset.builtinLabel),
                   React.createElement('span', { className: 'dshp-tag' }, t('prompts.templateSource')),
                   viewText.length > 0 ? React.createElement('span', null, t('prompts.viewChars', { len: viewText.length })) : null,
                   React.createElement('span', { className: 'dshp-spacer' }),

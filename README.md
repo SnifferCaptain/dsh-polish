@@ -16,7 +16,7 @@ A collection of independently switchable enhancements for DeepSeek Harness (DSH)
 | `workspace-lru` | ✔ | Reorders workspaces by recent use | Requires the workspace service and local state | Reduce page-structure dependencies |
 | `timer` | — | Timer-related capabilities | DSH's official automation tasks cover this use case; this component is disabled by default | Stopped; no new compatibility work |
 | `notify` | ✔ | Plays a sound or sends a notification when work needs attention | Desktop notifications depend on browser/OS permission; sound does not | Best-effort behavior |
-| `mode-switch` | ✔ | Switches a session between `standard`, `ptc`, `cordis`, and `minimal` | Switching a cold session requires resuming its Agent first | Maintain preset-switch compatibility |
+| `mode-switch` | ✔ | Switches idle sessions between built-in and custom presets | Switching a cold session requires resuming its Agent first | Maintain preset-switch compatibility |
 | `skill-loader` | ✔ | Loads `SKILL.md` files from the personal skills directory | May overlap with the official skill filesystem | Deduplicate at the root |
 | `prompts` | ✔ | Manages system and tool prompts per mode | `minimal` has a complete persona; custom `replace` intentionally takes it over | Track DSH preset compatibility |
 | `shell-local` | ✔ | Provides local shell capabilities | Availability depends on deployment permissions and sandbox policy | Fix explicit safety boundaries only |
@@ -27,30 +27,39 @@ A collection of independently switchable enhancements for DeepSeek Harness (DSH)
 | `ptc-log-repair` | — | Self-heals the "PTC dispatch repeats subCallId" corruption when opening a stored session | Repairs data only (renames the reused id of the later execution, atomic write with a timestamped backup); every other corruption is rethrown untouched | Track reader-side validation changes in DSH session format |
 | `better-model-config` | ✔ | In-row extension of the official Models page: per-model protocol (moves the model to a sibling route), fill-empty-field defaults, a reversible thinking switch, bidirectional /v1 auto-fix | One entry point (the official editor); writes the official `llm-pi-ai` config; queues while the editor is open, applies on close; prices display-only | Follow the official Models page DOM anchors (hashed class substrings) and the pi-ai config schema |
 | `workspace-guard` | ✔ | Watches the authoritative session list and re-attaches a persisted session that dropped out of its workspace's membership table, using its canonical cwd | Attach only: it never edits session logs and never detaches a session. It is **compensation, not interception** — the write that overwrites the table lives in core, so a plugin cannot veto it and can only reconcile afterwards | Track changes to the DSH workspace registry and session-persistence interfaces |
+| `intelligent-ui` | — | Interactive charts and one-shot editable tables in completed chat replies | Experimental; default off; submission contract checked from DSH 0.2.1-rc.5 through 0.4.0-rc.2 | Verify in a disposable session before regular use |
 
 ## Features
+
+### Intelligent UI (experimental)
+
+`intelligent-ui` is shipped inside `dsh-polish`. Its component row is off by default; while off, it adds no prompt guidance, chat card, or submission route. To try it, turn on `intelligent-ui` under Plugins → `dsh-polish` and use a disposable session. Ask for an interactive chart or editable table. Only a valid, closed `dsh-ui` JSON block from a successfully completed turn produces a card; the original Markdown remains intact.
+
+- **Charts:** line, grouped bar, and scatter, with series toggles, horizontal zoom, and point inspection. The card height is fixed; recent chart preferences and table edits survive a refresh in the same tab.
+- **Tables:** edit the cells and review the exact outgoing message (table values and source reply). **Send once** queues a real user message without overwriting the composer. Refreshing, scrolling, or editing cannot send. The Host reserves the submission before queuing it; a duplicate click or an ambiguous result is not retried.
 
 ### Prompt management
 
 `prompts` provides two kinds of prompt configuration:
 
-- **System prompts:** every Agent preset has its own read-only built-in template for `standard`, `ptc`, `cordis`, and `minimal`; user-created templates are listed separately. Template bodies support the variables `{{model}}` (current model name) and `{{provider}}`, substituted live at each model-call assembly (same source as DSH's built-in variables of the same name); any other `{{...}}` is kept as-is and never resolved. The component does the substitution itself and keeps its section non-interpolating, so a typo'd variable name can never make the assembly throw or break API availability.
+- **System prompts:** every preset in the current DSH roster, including user-defined presets, has its own read-only default; user-created templates are listed separately. Template bodies support the variables `{{model}}` (current model name) and `{{provider}}`, substituted live at each model-call assembly (same source as DSH's built-in variables of the same name); any other `{{...}}` is kept as-is and never resolved. The component does the substitution itself and keeps its section non-interpolating, so a typo'd variable name can never make the assembly throw or break API availability.
 - **Tool prompts:** only tool description text is changed. Tool parameters, names, and execution behavior are left untouched.
 
-Built-in templates come directly from DSH preset definitions and do not require model probing. System prompts support append and full replacement. Because `minimal` has a complete default persona, full replacement intentionally takes over that persona.
+Changing presets, selecting or deleting a template, and restoring the default take effect on the next assembly. Appending to a complete persona keeps its original text. Replacing a PTC prompt keeps the invocation rule and SDK. An omitted tool-mode list includes future presets; an explicit empty list selects none.
 
-The Tool Prompts page reads the global registry and each declared Agent preset scope through a read-only Host route. Opening the Tool Prompts tab performs one read; afterward the catalog changes only when you explicitly refresh it. It never discovers tools from live session model assembly, and background sessions cannot change the list while you edit. Refresh is refused while unsaved tool-prompt edits exist. The catalog is a stable union of declared global/preset tools; live session-only restrictions are intentionally not part of this editable catalog.
+The tool editor reads global and preset scopes, not live sessions. It changes native model-facing descriptions or the PTC `tools:sdk`, not registered capabilities or execution permissions. Some DSH versions cannot enumerate bindings exclusive to a PTC root. Use **Add by name** with the exact tool name. Saved names remain editable even when the current catalog cannot list them. On 0.2.2 the executor owns the outer `run_code` description and it remains unchanged.
 
-#### Context embedding (1.4.17)
+#### Context embedding
 
-Besides system/tool prompts, DSH injects several kinds of context the model sees on every request: the `Current runtime context.` snapshot (working directory, sandbox policy, approval policy, harness checkout, Web GUI URL), the skill catalog message, the time-context message, the model-switch notice, and the trailing compaction directive. The Contexts tab gives each kind its own row, and every row is adjustable:
+The Contexts tab covers runtime snapshots, skills, time, model changes, instruction files, the compaction directive and the prefix of new summaries.
 
 - **Runtime snapshot sections** — `working-directory:current`, `sandbox:policy`, `approval:policy`, `harness:source`, `app:web-surface` each support `keep` (unchanged), `off` (section removed from the snapshot), and, for the static ones, `custom` (your own text). Custom templates support the variables `{{cwd}}` (live working-directory projection), `{{checkout}}` and `{{webUrl}}` (captured once at plugin load from DSH's own rendered text), plus `{{model}}`/`{{provider}}`; any other `{{...}}` is kept as-is (fail-open). `sandbox:policy`/`approval:policy` are live session state, so v1 offers only keep/off — a static custom text would go stale.
 - **Skill prompt / time prompt / model-switch notice** — each supports `keep`, `off` (the message is dropped before commit), or `custom` (the message text is rewritten in place; the message id and the catalog source are preserved, so DSH's own digest logic still sees a stable catalog and the log does not accumulate copies). Catalog templates get `{{entries}}`, `{{count}}`, `{{note}}`; time templates get `{{turn}}`, `{{step}}`, `{{timestamp}}`.
 - **Compaction prompt (new in 1.4.17)** — the directive is not a system-prompt section but the final user message of a transient compaction request, so the component rewrites it in `llm/stream` (`purpose='compaction'`; the chunked preprocessing pass `compaction-chunk` keeps the core wording, because each slice must be summarized against its own slice). `keep` = the core text; `custom` = your template replaces it, with `{{model}}`, `{{provider}}`, `{{turns}}` (replayed message count). The replayed history is untouched; “use latest” copies the last real directive into the editor.
-- **Master switch** — turning the runtime snapshot off suppresses all optional contexts through DSH's official `suppressRuntimeContext()` extension point; only the required working-directory section is emptied explicitly.
-- **Isolation** — every default is keep/on, which means **zero rewriting**: no shadow context, no pre-step listener that rewrites a request, no suppression. The only always-on listener is the read-only `session/event` observer that feeds each row's "latest injected value" (it does not change request bytes). Turning the row off (or disabling the plugin) restores the exact original behavior. Config changes take effect at the next model step; already-committed messages are never rewritten (logs are append-only).
-- **Fixed strings** — the snapshot wrapper sentence and the "no longer apply" cleared sentence are hardcoded in DSH core with no hook between them and the commit, so the limit of a full-off configuration is one cleared sentence followed by silence.
+- **Checkpoint summary prefix** — DSH writes checkpoints directly. The prefix goes inside the new `<compacted-summary>` before the summary body. The fixed preamble, recent messages and prior checkpoints remain intact.
+- **Master switch** — `suppressRuntimeContext()` suppresses optional entries. Newer hosts restore the required working directory; check the persisted snapshot for the final text.
+- **Isolation** — defaults preserve the original text. Disabling the component stops rewriting requests. Committed messages are not edited.
+- **Fixed strings** — DSH owns the wrapper and clearing notices.
 
 #### Recent injected values (1.4.7)
 
@@ -115,7 +124,7 @@ The current state of thinking display, reasoning level, message recall, workspac
 
 ### GitHub Release tarball
 
-The Git repository intentionally does not track `lib/`, `test/`, or other generated/development files. The GitHub Release tarball is therefore the recommended GitHub installation source:
+Git omits the generated `lib/` files. Install a built tarball from a published release. The example uses 1.5.0; a local 1.6.0 build does not imply a published release:
 
 ```powershell
 dsh plugin --profile web add https://github.com/SnifferCaptain/dsh-polish/releases/download/v1.5.0/dsh-polish-1.5.0.tgz
@@ -143,6 +152,7 @@ From a source checkout:
 ```powershell
 npm run build:client
 npm run check:client
+npm test
 npm run pack:release
 ```
 
@@ -152,11 +162,11 @@ The command generates `release/dsh-polish-<version>.tgz`.
 
 ### Package boundary
 
-The npm package uses the `files` allowlist in `package.json`; it does not publish the whole source repository. The package keeps only runtime material: Host/Client build output, Host component entry points, `cordis.patch.yml`, published skills, and the two README files.
+The npm package uses the `files` allowlist in `package.json`; it does not publish the whole source repository. The package keeps only runtime material: Host/Client build output, Host component entry points, `cordis.patch.yml`, published skills, the compatibility notes, and the two README files.
 
 The following remain outside the npm tarball and/or Git repository:
 
-- `test/`: local regression tests; not committed to this public repository;
+- `test/`: compatibility and Intelligent UI tests are tracked in Git but excluded from the tarball; legacy maintainer fixtures are local only;
 - `src/`: Client source, maintained in the source checkout;
 - `scripts/`: build scripts, maintained in the source checkout;
 - `lib/`: generated before packing and included in the npm/Release tarball, but not committed to Git;
@@ -166,9 +176,9 @@ The following remain outside the npm tarball and/or Git repository:
 
 ## Compatibility
 
-The package declares:
+The 1.6 audit covers relevant interfaces in 23 published DSH builds from `0.2.1-rc.5` through `0.4.0-rc.2`. Four representative builds ran the actual prompt and tool assemblers. Submission checks used a simulated message sink. See the [compatibility notes](COMPATIBILITY.md). This is not full desktop validation of every version.
 
-- DSH: `>=0.2.0-rc.1 <0.3.0`;
+- DSH: `>=0.2.0-rc.1 <=0.4.0-rc.2`;
 - Node.js: use the Node.js/pnpm environment supplied by DSH for local builds;
 - `@deepseek-ai/dsh-client-ui-chat`, `@deepseek-ai/dsh-home-paths`, `@deepseek-ai/dsh-llm`, and `@deepseek-ai/dsh-tools` as optional peer dependencies supplied by the DSH runtime.
 
@@ -207,7 +217,7 @@ User-visible Client copy lives in `locale/zh.jsonc` and `locale/en.jsonc` (langu
 
 ### Tests
 
-Tests live in the maintainer's local `test/` directory and are not committed to this public repository or included in the package. Run the full local suite from a maintainer checkout with:
+Build first, then run the tracked tests below. Maintainers with the local legacy fixtures can also run `npm run test:local`.
 
 ```powershell
 npm test
@@ -235,7 +245,7 @@ The maintainer should also:
 - scan the final package for personal paths, credentials, and development-only files;
 - install the tarball in a clean DSH profile and verify `application: applied` plus actual page behavior.
 
-Current package version: **v1.5.0**. Release history is recorded by Git tags.
+Current package version: **v1.6.0**. Release history is recorded by Git tags.
 
 ## Known boundaries
 

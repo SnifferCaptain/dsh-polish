@@ -137,6 +137,25 @@
         'dsh-polish: thinking renderer',
       )
 
+      // No chat registration, stylesheet, or transport while this row is off.
+      ctx.effect(
+        function () {
+          return ctx.configForms.whileServed([NS_INTELLIGENT_UI], function () {
+            var slot = 'conversation.chat.turnTail'
+            var Tail = makeIntelligentUiTail(ctx)
+            var off = ctx.slots.inject(slot, function () {
+              return ctx.slots.register({ name: slot, id: NS_INTELLIGENT_UI, order: 30 }, Tail)
+            })
+            var style = upsertStyle('dsh-polish-intelligent-ui-style', INTELLIGENT_UI_CSS)
+            return function () {
+              if (typeof off === 'function') off()
+              if (style) style.remove()
+            }
+          })
+        },
+        'dsh-polish: intelligent UI completed turns',
+      )
+
       // ---- component B needs the session Remote namespace for its writes, so
       // it lives behind its own injection: a deployment without `remote.session`
       // loses the slider only, never component A.
@@ -172,7 +191,7 @@
         )
 
         // Component C: a hidden anchor per session, so the focused input can
-        // find its session and the engine can reach `remote.session.page`.
+        // find its session and read `remote.session.events` (formerly `page`).
         // Mounted unconditionally (exactly like the always-on session-capture
         // above) so the anchor + registry always exist. The anchor itself is inert
         // — the actual recall behaviour is still gated by the row's served state
@@ -211,7 +230,7 @@
         )
 
         // 0.4.79: component M（会话瘦身）移入本注入块——页面新增
-        // remote.session.modelCatalog() 读取（compact 模型下拉的数据源，
+        // remote.models.catalog()（旧版 session.modelCatalog）读取（compact 模型下拉的数据源，
         // 与输入框模型选择器同一远程契约）。部署没有 remote.session 时
         // 整个瘦身页缺席（此前页面仍渲染但模型只能手填；此部署有该服务）。
         child.effect(
